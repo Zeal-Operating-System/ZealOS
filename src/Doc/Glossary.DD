@@ -186,6 +186,7 @@ $ID,-2$$LK,"Bt, Bts, Btr, Btc, BEqual",A="HI:Bit"$
 $LK,"Define",A="HI:Define"$
 $LK,"DolDoc",A="FI:::/Doc/DolDocOverview.DD"$
 $LK,"Editor Link Types",A="MN:LK_FILE"$
+$LK,"Ext2 File System",A="FI:::/Doc/Ext2.DD"$
 $LK,"files_find_mask",A="FI:::/Doc/FileUtils.DD"$
 $LK,"Hash Table",A="HI:Hash"$
 $LK,"InFile",A="HI:InFile"$

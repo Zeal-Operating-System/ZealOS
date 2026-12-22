@@ -24,7 +24,7 @@ $BK,1$WARNING:$BK,0$	This command erases everything on a hard drive.  It reparti
 $BK,1$WARNING:$BK,0$	This command doesn't play well with other operating systems.	You'll need to do a $LK,"BootMHDZero",A="MN:BootMHDZero"$() to restore your drive to a state where other operating systems can partition it.
 $ID,-2$
 $ID,-2$2) $LK,"Format",A="MN:Format"$($FG,2$'D'$FG$,$FG,2$ TRUE$FG$,$FG,2$ FALSE$FG$,$FG,2$ FSt_FAT32$FG$)
-$ID,2$This command formats a drive with $FG,2$FAT32$FG$ or the $LK,"RedSea",A="FI:::/Doc/RedSea.DD"$ file system type.	Use the drive letter of the partition in place of $FG,2$'D'$FG$.
+$ID,2$This command formats a drive with the $FG,2$FAT32$FG$, $LK,"RedSea",A="FI:::/Doc/RedSea.DD"$ or $LK,"ext2",A="FI:::/Doc/Ext2.DD"$ file system type.	Use the drive letter of the partition in place of $FG,2$'D'$FG$.
 
 $BK,1$WARNING:$BK,0$	If you are upgrading, be sure not to lose the file, $FG,2$/Boot/OldMBR.BIN$FG$.
 
@@ -37,6 +37,8 @@ $ID,2$This command recompiles the source code on a drive and writes to the $UL,1
 $ID,-2$5) Use Linux's Grub or ZealOS' $LK,"BootMHDIns",A="MN:BootMHDIns"$($FG,2$'D'$FG$)
 $ID,2$
 The $LK,"BootMHDIns",A="MN:BootMHDIns"$() command places a boot loader on a drive.	It saves the old master boot record to $FG,2$/Boot/OldMBR.BIN$FG$ and replaces it.	When you boot, you will have the option of booting the old master boot record.	This command can be skipped if you already have a boot loader.	Be sure not to lose the copy of the old boot record, like if you reformat the drive.
+
+If the partition is ext2, this step is different: see $LK,"Booting from ext2",A="FF:::/Doc/Ext2.DD,Booting from ext2"$.
 
 Delete $FG,2$/Boot/OldMBR.BIN$FG$ if you want to get a fresh copy of a mbr, like if installing from your own custom CD containing it's own $FG,2$/Boot/OldMBR.BIN$FG$ onto a system with a non-ZealOS boot loader.
 
