@@ -134,9 +134,39 @@ U0 OSMerge(U8 dst_drv, U8 src_drv=':')
 
 }
 
+I64 Ext2BootLetterGet(I64 drv_let, Bool upgrade)
+{//Ask for the FAT32 partition that ext2 partition drv_let boots from. upgrade: it must be FAT32
+//already, and 0 is returned if the user skips it.
+	I64		 res;
+	U8		*st;
+	CDrive	*drive;
+
+	while (TRUE)
+	{
+		if (upgrade)
+			st = StrGet("\nFAT32 Boot Partition Letter (ENTER to skip): ");
+		else
+			st = StrGet("\nFAT32 Boot Partition Letter: ");
+		if (*st)
+			res = Letter2Letter(*st);
+		else
+			res = 0;
+		Free(st);
+		if (upgrade && !res)
+			return 0;
+		if ('A' <= res <= 'Z' && res != drv_let)
+		{
+			if (!upgrade)
+				return res;
+			if ((drive = Letter2Drive(res, FALSE)) && drive->fs_type == FSt_FAT32)
+				return res;
+		}
+	}
+}
+
 U0 OSUpgrade()
 {
-	I64		 drv_let, ch;
+	I64		 drv_let, ch, ext2_boot_let;
 	U8		*st, *port_st;
 	CTask	*task;
 
@@ -188,7 +218,12 @@ U0 OSUpgrade()
 	XTalkWait(task, "BootHDIns('%C');\n\nB\n0x20000\nC\n%s\n\n", drv_let, port_st);
 	XTalkWait(task, "\n\n"); //skip through Disk Cache, Options
 
-	if (!sys_is_uefi_booted)
+	if (Letter2Drive(drv_let)->fs_type == FSt_EXT2)
+	{//Kernel and all Limine files on the boot partition must match the new system.
+		if (ext2_boot_let = Ext2BootLetterGet(drv_let, TRUE))
+			LimineExt2Ins(ext2_boot_let, drv_let);
+	}
+	else if (!sys_is_uefi_booted)
 	{
 		"$$RED$$Install Master Boot Loader?$$FG$$";
 		if (YorN)
@@ -374,7 +409,7 @@ U0 VMInstallWiz()
 
 U0 RegularInstallWiz()
 {
-	I64		 drv_let;
+	I64		 drv_let, ext2_boot_let = 0;
 	U8		*st, *port_st;
 	I64		 ch;
 	CTask	*task;
@@ -430,23 +465,35 @@ U0 RegularInstallWiz()
 		{
 			"$$PURPLE$$1$$FG$$) Use FAT32\n"
 			"$$PURPLE$$2$$FG$$) Use RedSea\n"
+			"$$PURPLE$$3$$FG$$) Use ext2 (needs a separate FAT32 boot partition, boots with Limine)\n"
 			"\nFile System Type: ";
 			ch = CharGet;
 			'\n';
 		}
-		while (!('1' <= ch <= '2'));
+		while (!('1' <= ch <= '3'));
 
 		if (ch == '1')
 			Format(drv_let,, FALSE, FSt_FAT32);
-		else
+		else if (ch == '2')
 			Format(drv_let,, FALSE, FSt_REDSEA);
+		else
+			Format(drv_let,, FALSE, FSt_EXT2);
+	}
+	if (Letter2Drive(drv_let)->fs_type == FSt_EXT2)
+	{//Also asked when an ext2 partition was not formatted: it can't boot by itself.
+		ext2_boot_let = Ext2BootLetterGet(drv_let, FALSE);
+		"$$RED$$Format %C Partition as FAT32?$$FG$$\n", ext2_boot_let;
+		if (YorN)
+			Format(ext2_boot_let,, FALSE, FSt_FAT32);
 	}
 	InstallDrive(drv_let);
 
 
 	XTalkWait(task, "BootHDIns('%C');\n\nB\n0x20000\nC\n%s\n\n", drv_let, port_st);
 	XTalkWait(task, "\n\n"); //skip through Disk Cache, Options
-	if (!sys_is_uefi_booted)
+	if (ext2_boot_let)
+		LimineExt2Ins(ext2_boot_let, drv_let);
+	else if (!sys_is_uefi_booted)
 	{
 		"$$RED$$Install Master Boot loader?$$FG$$";
 		if (YorN)
