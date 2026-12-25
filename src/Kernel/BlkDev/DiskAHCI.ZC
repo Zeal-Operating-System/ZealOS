@@ -775,6 +775,45 @@ I64 AHCIAtaBlksWrite(CBlkDev *bd, U8 *buf, I64 blk, I64 count)
 	return byte_count;
 }
 
+U0 AHCIAtaFlush(CBlkDev *bd)
+{//Make the disk write its cache to the medium, and wait for it. Throws 'AHCI' if it fails.
+	CPortCmdTable	*cmd_table;
+	CFisH2D			*cmd_fis;
+	CAHCIPort		*port = bd->ahci_port;
+	CPortCmdHeader	*cmd_header;
+	I64				 cmd_slot;
+	Bool			 unlock;
+
+	if (port->signature != AHCI_PxSIG_ATA)
+	{
+		SysErr("AHCI: Drive is not an ATA drive!\n");
+		throw('AHCI');
+	}
+
+	unlock		= BlkDevLock(bd);
+	cmd_slot	= AHCIPortCmdSlotGet(bd->port_num);
+	cmd_header	= AHCIPortActiveHeaderGet(bd->port_num, cmd_slot);
+
+	cmd_header->prdt_len = 0; //No data.
+	PCIBtr(&cmd_header->desc, AHCI_CH_DESCf_W);
+
+	cmd_table = cmd_header->cmd_table_base;
+	MemSet(cmd_table, 0, sizeof(CPortCmdTable));
+
+	cmd_fis = cmd_table->cmd_fis;
+	cmd_fis->type		= FISt_H2D;
+	PCIBts(&cmd_fis->desc, AHCI_CF_DESCf_C); //Set Command bit in H2D FIS
+	cmd_fis->command	= ATA_FLUSH_CACHE_EXT;
+	cmd_fis->device		= 1 << 6;
+
+	AHCIPortWait(bd->port_num, tS + 2);
+	PCIBts(&port->cmd_issue, cmd_slot); //Issue the command.
+	AHCIPortCmdWait(bd->port_num, cmd_slot); //No time limit: a full cache can take seconds.
+
+	if (unlock)
+		BlkDevUnlock(bd);
+}
+
 I64 AHCIAtapiBlksRead(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool lock=TRUE)
 {//Read 'count' amount of blocks from block 'blk' in AHCI ATAPI device. Returns num of bytes transferred.
 	CPortCmdTable	*cmd_table;

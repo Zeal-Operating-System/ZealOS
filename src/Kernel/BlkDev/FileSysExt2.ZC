@@ -755,12 +755,14 @@ U0 Ext2StateMark(CDrive *drive)
 {//Before the first write of an operation, mark the volume "not clean" on disk, so a crash half way
 //makes e2fsck check it. $LK,"Ext2MetaFlush",A="MN:Ext2MetaFlush"$() marks it clean again. A volume that was
 //not clean when mounted stays so (only e2fsck clears it).
+//$LK,"BlkFlush",A="MN:BlkFlush"$() because a disk writes its cache in any order: the mark must be there first.
 	CExt2Info *info = Ext2Info(drive);
 
 	if (!info->state_marked && info->sb.s_state & EXT2_VALID_FS)
 	{
 		info->sb.s_state &= ~EXT2_VALID_FS;
 		BlkWrite(drive, &info->sb, drive->drv_offset + 2, 2);
+		BlkFlush(drive);
 		info->state_marked = TRUE;
 	}
 }
@@ -835,6 +837,7 @@ U0 Ext2MetaFlush(CDrive *drive)
 	Ext2BlkWrite(drive, info->gdt, info->sb.s_first_data_block + 1, info->gdt_blks);
 	if (info->state_marked)
 	{//Last write of the operation: clean again. (Before the GDT write it would be marked again.)
+		BlkFlush(drive); //Everything else must be on the disk first.
 		info->sb.s_state |= EXT2_VALID_FS;
 		info->state_marked = FALSE;
 	}

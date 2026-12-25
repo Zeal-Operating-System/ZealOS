@@ -131,3 +131,26 @@ Bool BlkWrite(CDrive *drive, U8 *buf, I64 blk, I64 count)
 
 	return res;
 }
+
+U0 BlkFlush(CDrive *drive)
+{//Return when all earlier writes are on the medium. A disk keeps writes in its cache, and writes
+//them in any order. Without this, a power cut can lose an old write and keep a newer one.
+	Bool	 unlock;
+	CBlkDev	*bd = drive->bd;
+
+	DriveCheck(drive);
+	if (bd->type != BDT_ATA)
+		return;
+	try
+	{
+		unlock = DriveLock(drive);
+		BlkDevInit(bd);
+		AHCIAtaFlush(bd);
+		bd->last_time = tS;
+		if (unlock)
+			DriveUnlock(drive);
+	}
+	catch
+		if (unlock)
+			DriveUnlock(drive);
+}

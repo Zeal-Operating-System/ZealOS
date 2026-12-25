@@ -47,7 +47,7 @@ The kernel that boots is the copy on $FG,2$C$FG$.  Each time you recompile the k
 The installer's Upgrade option asks for the $FG,2$FAT32$FG$ partition, too, and updates the kernel and the $FG,2$Limine$FG$ files there.
 
 $FG,5$Safety$FG$
-ext2 has no journal.  While ZealOS writes, the volume is marked "not clean", and it is marked clean again at the end of each operation.  If the power fails half way, or an error stops a write, the mark stays until $FG,2$e2fsck$FG$ is run in Linux.  ZealOS still mounts such a volume.  When a file is overwritten, the old blocks are freed only after the new data is written, if there is room for both.
+ext2 has no journal.  While ZealOS writes, the volume is marked "not clean", and it is marked clean again at the end of each operation.  Both times, $LK,"BlkFlush",A="MN:BlkFlush"$() makes the disk empty its write cache, so that the marks and the other writes reach the disk in the right order.  If the power fails half way, or an error stops a write, the mark stays until $FG,2$e2fsck$FG$ is run in Linux.  ZealOS still mounts such a volume.  When a file is overwritten, the old blocks are freed only after the new data is written, if there is room for both.
 
 $LK,"DiskCheck",A="MN:DiskCheck"$() compares the free counts with the bitmaps, and can correct the counts.  It is not a replacement for $FG,2$e2fsck$FG$.
 
