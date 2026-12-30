@@ -433,6 +433,10 @@ public extern	Bool	 DriveEnable(U8 drv_let, Bool val);
 
 #help_index "Install;File/Cmd Line (Typically);Cmd Line (Typically);"
 public extern U0 Format(U8 drv_let, Bool quick=TRUE, Bool confirm=TRUE, I64 type=FSt_FAT32);
+public extern Bool Ext2Format(U8 drv_let, Bool quick=TRUE);
+public extern I64 Ext2CheckDisk(U8 drv_let, Bool fix=FALSE);
+public extern I64 Ext2UnusedDriveSpace(U8 drv_let=0);
+public extern U8 *Ext2BlkBmpRead(U8 drv_let, I64 *_blks);
 
 #help_index "Install;Memory/BlkPool"
 public extern I64 Scale2Mem(I64 min, I64 max, I64 limit=2*1024*1024*1024);

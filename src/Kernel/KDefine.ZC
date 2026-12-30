@@ -225,7 +225,8 @@ U0 SysDefinesLoad()
 						"NTFS\0"
 						"LINUX\0"
 						"SWAP\0"
-						"UNKNOWN\0");
+						"UNKNOWN\0"
+						"EXT2\0");
 
 	DefineListLoad("ST_TASK_FLAGS",
 						"Task Lock\0"

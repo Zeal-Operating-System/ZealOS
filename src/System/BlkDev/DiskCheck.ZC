@@ -245,6 +245,10 @@ public I64 DiskCheck(U8 drv_let=0, Bool fix=FALSE, Bool confirm=TRUE)
 			errs = FAT32CheckDisk(drv_let, &fix, &confirm);
 			break;
 
+		case FSt_EXT2:
+			errs = Ext2CheckDisk(drv_let, fix);
+			break;
+
 		default:
 			PrintErr("File System Not Supported\n");
 	}
@@ -356,6 +360,44 @@ U0 FAT32DriveView(U8 drv_let=0)
 	DCDel(dc);
 }
 
+U0 Ext2DriveView(U8 drv_let=0)
+{
+	I64	 i = 0, x, y, blks,
+		 l = (GR_HEIGHT - 3 * FONT_HEIGHT) * (GR_WIDTH - FONT_WIDTH << 1);
+	U8	*bitmap = Ext2BlkBmpRead(drv_let, &blks);
+	CDC	*dc;
+
+	if (!bitmap)
+		return;
+	dc = DCAlias;
+	SettingsPush; //See $LK,"SettingsPush",A="MN:SettingsPush"$
+	WinMax;
+	WinBorder(ON);
+	DocCursor;
+	DocClear;
+	DCFill;
+	for (y = 0; y < GR_HEIGHT - 3 * FONT_HEIGHT; y++)
+	{
+		if (KeyScan)
+			break;
+		for (x = 0; x < GR_WIDTH - FONT_WIDTH << 1; x++)
+		{
+			if (Bt(bitmap, i * blks / l))
+				dc->color = ROP_XOR + BLUE ^ TRANSPARENT;
+			else
+				dc->color = ROP_XOR + WHITE ^ TRANSPARENT;
+			GrPlot(dc, x, y);
+			i++;
+		}
+	}
+	Free(bitmap);
+	CharGet;
+
+	SettingsPop;
+	DCFill;
+	DCDel(dc);
+}
+
 public U0 DriveView(U8 drv_let=0)
 {//Drive view. Graph the allocation map's fragmentation.
 	CDrive *drive = Letter2Drive(drv_let), *old_dv = Fs->cur_dv;
@@ -369,6 +411,10 @@ public U0 DriveView(U8 drv_let=0)
 
 		case FSt_FAT32:
 			FAT32DriveView(drv_let);
+			break;
+
+		case FSt_EXT2:
+			Ext2DriveView(drv_let);
 			break;
 
 		default:
@@ -493,6 +539,10 @@ public I64 DriveUnused(U8 drv_let=0)
 
 		case FSt_FAT32:
 			res = FAT32UnusedDriveSpace(drv_let);
+			break;
+
+		case FSt_EXT2:
+			res = Ext2UnusedDriveSpace(drv_let);
 			break;
 
 		default:

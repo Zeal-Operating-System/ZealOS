@@ -6,6 +6,138 @@ I64 FSize(CFile *f)
 		return 0;
 }
 
+U0 Ext2CFileGrow(CFile *f, I64 size)
+{//ext2 CFile: make clus_buf hold at least size bytes. New bytes are zero.
+	I64	 n;
+	U8	*buf;
+
+	if (size > f->buf_size || !f->clus_buf)
+	{
+		n = MaxI64(MaxI64(size, f->buf_size * 2), BLK_SIZE);
+		n = (n + BLK_SIZE - 1) & ~(BLK_SIZE - 1);
+		buf = CAlloc(n, MHeapCtrl(f)); //Same heap as f: another task might be growing it.
+		if (f->clus_buf)
+		{
+			MemCopy(buf, f->clus_buf, f->buf_size);
+			Free(f->clus_buf);
+		}
+		f->clus_buf = buf;
+		f->buf_size = n;
+	}
+}
+
+Bool Ext2CFileLoad(CFile *f)
+{//ext2 CFile: read the whole file (f->de from FileFind) into clus_buf.
+	CExt2Inode	 inode;
+	U8			*data = NULL;
+	I64			 size = 0;
+	Bool		 unlock = FALSE;
+
+	try
+	{
+		unlock = DriveLock(f->drive);
+		if (Ext2InodeRead(f->drive, f->de.clus, &inode))
+			data = Ext2InodeDataRead(f->drive, &inode, &size);
+		if (unlock)
+			DriveUnlock(f->drive);
+	}
+	catch
+	{
+		if (unlock)
+			DriveUnlock(f->drive);
+	}
+	if (!data)
+		return FALSE;
+	Ext2CFileGrow(f, size);
+	MemCopy(f->clus_buf, data, size);
+	Free(data);
+	f->de.size = size;
+
+	return TRUE;
+}
+
+CFile *Ext2FOpen(CFile *f, U8 *full_name, U8 *flags, I64 count)
+{//$LK,"FOpen",A="MN:FOpen"$() on ext2. ext2 has no cluster chains: the file is kept in memory
+//(clus_buf) and written as a whole by $LK,"FClose",A="MN:FClose"$(). 'c' (contiguous) is ignored.
+	CDirContext	*dirc;
+	Bool		 ok = FALSE;
+
+	if (StrOcc(flags, 'w'))
+	{
+		f->flags |= FF_WRITE | FF_NEEDS_WRITE;
+		if (!Ext2Writable(f->drive))
+			Free(full_name);
+		else if (StrOcc(flags, '+') && FileFind(full_name, &f->de, FUF_JUST_FILES))
+		{
+			Free(full_name);
+			ok = Ext2CFileLoad(f);
+		}
+		else
+		{
+			if (!StrOcc(flags, '+'))
+				Del(full_name,,, FALSE);
+			f->de.full_name = full_name;
+			f->flags |= FF_NEW_FILE;
+			if (dirc = DirContextNew(full_name))
+			{
+				StrCopy(f->de.name, dirc->mask);
+				DirContextDel(dirc);
+				if (count > 0)
+				{
+					f->de.size = count << BLK_SIZE_BITS;
+					Ext2CFileGrow(f, f->de.size);
+				}
+				else
+					Ext2CFileGrow(f, BLK_SIZE);
+				ok = TRUE;
+			}
+		}
+	}
+	else if (FileFind(full_name, &f->de, FUF_JUST_FILES))
+	{
+		Free(full_name);
+		if (ok = Ext2CFileLoad(f))
+			f->max_blk = (FSize(f) + BLK_SIZE - 1) >> BLK_SIZE_BITS - 1;
+	}
+	else
+		Free(full_name);
+	if (ok)
+		return f;
+	Free(f->clus_buf);
+	Free(f->de.full_name);
+	Free(f);
+
+	return NULL;
+}
+
+U0 Ext2FClose(CFile *f)
+{//$LK,"FClose",A="MN:FClose"$() on ext2: write the whole file if it was opened for writing.
+	CDirContext	*dirc;
+	Bool		 ok = TRUE;
+
+	if (f->flags & FF_NEEDS_WRITE)
+	{
+		if (!(f->flags & FF_USE_OLD_DATETIME))
+			f->de.datetime = Now;
+		if (f->de.size < 0)
+			f->de.size = 0;
+		Ext2CFileGrow(f, f->de.size); //The caller may have set de.size.
+		if (dirc = DirContextNew(f->de.full_name))
+		{
+			ok = Ext2FileWrite(dirc->drive, Fs->cur_dir, dirc->mask, f->clus_buf, f->de.size,
+						f->de.datetime, f->de.attr) != 0;
+			DirContextDel(dirc);
+		}
+		else
+			ok = FALSE;
+	}
+	Free(f->clus_buf);
+	Free(f->de.full_name);
+	Free(f);
+	if (!ok)
+		throw('File');
+}
+
 CFile *FOpen(U8 *filename, U8 *flags, I64 count=0)
 {//Allows flags "r","w","w+". "c" for contiguous.
 //(It uses $LK,"StrOcc",A="MN:StrOcc"$() for 'w', 'r', '+', 'c')
@@ -23,6 +155,8 @@ CFile *FOpen(U8 *filename, U8 *flags, I64 count=0)
 	f->file_clus_num = INVALID_CLUS;
 	full_name = FileNameAbs(filename);
 	f->drive = Letter2Drive(*full_name);
+	if (f->drive->fs_type == FSt_EXT2)
+		return Ext2FOpen(f, full_name, flags, count);
 	if (f->drive->fs_type == FSt_REDSEA)
 		contiguous = TRUE;
 	if (contiguous)
@@ -83,7 +217,9 @@ U0 FClose(CFile *f)
 {//Close CFile, updating directory.
 	CDirContext *dirc;
 
-	if (f)
+	if (f && f->drive->fs_type == FSt_EXT2)
+		Ext2FClose(f);
+	else if (f)
 	{
 		if (f->flags & FF_BUF_DIRTY)
 		{
@@ -162,7 +298,13 @@ Bool FBlkRead(CFile *f, U8 *buf, I64 blk=FFB_NEXT_BLK, I64 count=1)
 	if (count <= 0)
 		return TRUE;
 
-	if (f->flags & FF_CONTIGUOUS)
+	if (drive->fs_type == FSt_EXT2)
+	{//Blocks past the end of the file read as zeros.
+		Ext2CFileGrow(f, (blk + count) << BLK_SIZE_BITS);
+		MemCopy(buf, f->clus_buf + blk << BLK_SIZE_BITS, count << BLK_SIZE_BITS);
+		blk += count;
+	}
+	else if (f->flags & FF_CONTIGUOUS)
 	{
 		BlkRead(drive, buf, Clus2Blk(drive, c) + blk, count);
 		blk += count;
@@ -226,7 +368,16 @@ Bool FBlkWrite(CFile *f, U8 *buf, I64 blk=FFB_NEXT_BLK, I64 count=1)
 		return FALSE;
 	if (count <= 0)
 		return TRUE;
-	if (f->flags & FF_CONTIGUOUS)
+	if (drive->fs_type == FSt_EXT2)
+	{
+		Ext2CFileGrow(f, (blk + count) << BLK_SIZE_BITS);
+		MemCopy(f->clus_buf + blk << BLK_SIZE_BITS, buf, count << BLK_SIZE_BITS);
+		blk += count;
+		if (f->de.size < blk << BLK_SIZE_BITS)
+			f->de.size = blk << BLK_SIZE_BITS;
+		f->flags |= FF_NEEDS_WRITE;
+	}
+	else if (f->flags & FF_CONTIGUOUS)
 	{
 		BlkWrite(drive, buf, Clus2Blk(drive, c) + blk, count);
 		blk += count;

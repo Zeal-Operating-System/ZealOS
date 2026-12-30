@@ -77,6 +77,7 @@ U0 DriveDel(CDrive *drive)
 {//Delete drive
 	if (drive->fs_type == FSt_REDSEA && drive->next_free)
 		RedSeaFreeFreeList(drive);
+	Ext2Free(drive);
 	Free(drive->cur_fat_blk);
 	Free(drive->fis);
 	MemSet(drive, 0, sizeof(CDrive));
@@ -304,6 +305,7 @@ Bool Drive(U8 drv_let=0)
 		case FSt_REDSEA:
 		case FSt_ISO9660:
 		case FSt_FAT32:
+		case FSt_EXT2:
 			return TRUE;
 
 		default:

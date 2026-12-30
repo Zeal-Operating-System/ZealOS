@@ -13,6 +13,7 @@
 #include "FileSysISO"
 #include "FileSysRedSea"
 #include "FileSysFAT"
+#include "FileSysExt2"
 #include "DiskDirContext"
 #include "DiskFind"
 #include "DiskDirB"

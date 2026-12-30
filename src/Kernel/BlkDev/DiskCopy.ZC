@@ -31,6 +31,7 @@ Bool CopySingle(U8 *f1, U8 *f2) //Just one file
 	U8		*absf1 = FileNameAbs(f1), *absf2 = FileNameAbs(f2), *buf;
 	I64		 count, n, size, attr1 = FileAttr(f1), attr2 = FileAttr(f2), i, j, time = counts.jiffies;
 	CFile	*in_file = NULL, *out_file = NULL;
+	Bool	 whole_file;
 
 	if (!StrCompare(absf1, absf2))
 	{//onto self?
@@ -38,9 +39,11 @@ Bool CopySingle(U8 *f1, U8 *f2) //Just one file
 		Free(absf2);
 		return FALSE;
 	}
+	//$LK,"CFile",A="MN:CFile"$ holds ext2 files whole in memory anyway.
+	whole_file = Letter2Drive(*absf1)->fs_type == FSt_EXT2 || Letter2Drive(*absf2)->fs_type == FSt_EXT2;
 	Free(absf1);
 	Free(absf2);
-	if (attr1 != attr2)
+	if (attr1 != attr2 || whole_file)
 		return CopySingleZ(f1, f2);
 	buf = MAlloc(COPY_BUF_BLKS << BLK_SIZE_BITS);
 	if (attr1 & RS_ATTR_CONTIGUOUS)
@@ -117,6 +120,10 @@ I64 Del(U8 *files_find_mask, Bool make_mask=FALSE, Bool del_dir=FALSE, Bool prin
 
 			case FSt_FAT32:
 				res = FAT32FilesDel(dirc->drive, Fs->cur_dir, dirc->mask, 0, del_dir, print_message);
+				break;
+
+			case FSt_EXT2:
+				res = Ext2FilesDel(dirc->drive, Fs->cur_dir, dirc->mask, 0, del_dir, print_message);
 				break;
 
 			case FSt_ISO9660:
