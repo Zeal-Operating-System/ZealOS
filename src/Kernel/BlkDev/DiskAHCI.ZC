@@ -1181,21 +1181,25 @@ Bool AHCIBootDVDProbeAll(CBlkDev *bd)
 }
 
 Bool AHCIAtapiRBlks(CDrive *drive, U8 *buf, I64 blk, I64 count)
-{
+{//Also reads blocks before and after, for the cache. The first piece starts up to max_reads before blk, others right at blk.
 	CBlkDev	*bd			= drive->bd;
-	I64		 spc		= bd->blk_size >> BLK_SIZE_BITS, n, blk2,
-			 l2			= bd->max_reads << 1 + spc << 1;
-	U8		*dvd_buf;//	= MAlloc(l2 << BLK_SIZE_BITS);
+	I64		 spc		= bd->blk_size >> BLK_SIZE_BITS, n, m, blk2, l2,
+			 max_l2		= bd->max_reads << 1 + spc << 1,
+			 before		= bd->max_reads;
+	U8		*dvd_buf;
 
-	if (bd->type == BDT_ATAPI)
+	if (bd->type != BDT_ATAPI)
+		return FALSE;
+
+	dvd_buf	= MAlloc(max_l2 << BLK_SIZE_BITS);
+	while (count > 0)
 	{
-		dvd_buf	= MAlloc(l2 << BLK_SIZE_BITS);
-
-		if (blk <= bd->max_reads)
+		if (blk <= before)
 			blk2 = 0;
 		else
-			blk2 = FloorU64(blk - bd->max_reads, spc);
+			blk2 = FloorU64(blk - before, spc);
 
+		l2 = max_l2;
 		if (blk2 + l2 > drive->size + drive->drv_offset)
 			l2 = drive->size + drive->drv_offset - blk2;
 
@@ -1207,12 +1211,14 @@ Bool AHCIAtapiRBlks(CDrive *drive, U8 *buf, I64 blk, I64 count)
 		if (bd->flags & BDF_READ_CACHE)
 			DiskCacheAdd(drive, dvd_buf, blk2, n * spc);
 
-		MemCopy(buf, dvd_buf + (blk - blk2) << BLK_SIZE_BITS, count << BLK_SIZE_BITS);
-		Free(dvd_buf);
-
+		m = MinI64(count, blk2 + l2 - blk); //dvd_buf doesn't hold more
+		MemCopy(buf, dvd_buf + (blk - blk2) << BLK_SIZE_BITS, m << BLK_SIZE_BITS);
+		buf	  += m << BLK_SIZE_BITS;
+		blk	  += m;
+		count -= m;
+		before = 0;
 	}
-	else
-		return FALSE;
+	Free(dvd_buf);
 
 	return TRUE;
 }
