@@ -59,6 +59,11 @@ extern Bool	FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_
 extern Bool	FAT32FileFind(CDrive *drive, I64 cur_dir_clus, U8 *name, CDirEntry *_res, I64 fuf_flags=0);
 extern U0	FAT32Init(CDrive *drive);
 
+extern Bool	Ext2Init(CDrive *drive);
+extern U0	Ext2Free(CDrive *drive);
+extern Bool	Ext2FileFind(CDrive *drive, I64 cur_dir_clus, U8 *name, CDirEntry *_res, I64 fuf_flags=0);
+extern Bool	Ext2DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_chain);
+
 extern U0 Free(U8 *addr);
 
 extern Bool		 FBlkRead(CFile *f,  U8 *buf, I64 blk=FFB_NEXT_BLK, I64 count=1);

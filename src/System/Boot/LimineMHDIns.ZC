@@ -169,3 +169,67 @@ Bool LimineMHDIns(U8 drv_let)
 	return TRUE;
 
 }
+
+U8 *limine_ext2_files[4] = {"/Boot/ZealBooter.ELF", "/Boot/Limine-BIOS.SYS",
+							"/EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/BOOTIA32.EFI"};
+
+Bool LimineExt2Ins(U8 boot_let, U8 sys_let, U8 *src_root="::")
+{//Make an ext2 system drive bootable with Limine. Copies sys_let:/Boot/Kernel.ZXE (made by
+//$LK,"BootHDIns",A="MN:BootHDIns"$()) and the Limine files from src_root (/Boot/Limine-BIOS.SYS,
+///Boot/ZealBooter.ELF, /EFI/BOOT/BOOT*.EFI; the install CD has them) to the FAT32 partition
+//boot_let, installs the Limine MBR and writes /Boot/Limine.CONF there.
+	CDrive	*boot_drive = Letter2Drive(boot_let), *sys_drive = Letter2Drive(sys_let);
+	U8		*src, *dst;
+	I64		 i;
+	Bool	 res = TRUE;
+
+	if (!boot_drive || boot_drive->fs_type != FSt_FAT32)
+	{
+		"\n" ST_ERR_ST "Boot partition %C: must be FAT32.\n", boot_let;
+		return FALSE;
+	}
+	if (!sys_drive || sys_drive->fs_type != FSt_EXT2)
+	{
+		"\n" ST_ERR_ST "System partition %C: must be ext2.\n", sys_let;
+		return FALSE;
+	}
+	dst = MStrPrint("%C:/Boot", boot_let);
+	DirMake(dst);
+	Free(dst);
+	dst = MStrPrint("%C:/EFI", boot_let);
+	DirMake(dst);
+	Free(dst);
+	dst = MStrPrint("%C:/EFI/BOOT", boot_let);
+	DirMake(dst);
+	Free(dst);
+
+	src = MStrPrint("%C:/Boot/Kernel.ZXE", sys_let);
+	dst = MStrPrint("%C:/Boot/Kernel.ZXE", boot_let);
+	if (!Copy(src, dst))
+		res = FALSE;
+	Free(src);
+	Free(dst);
+	for (i = 0; i < 4 && res; i++)
+	{
+		src = MStrPrint("%s%s", src_root, limine_ext2_files[i]);
+		dst = MStrPrint("%C:%s", boot_let, limine_ext2_files[i]);
+		if (FileFind(src))
+		{
+			if (!Copy(src, dst))
+				res = FALSE;
+		}
+		else if (i < 2)
+		{//BOOT*.EFI are only needed for UEFI.
+			"\n" ST_ERR_ST "Missing %s\n", src;
+			res = FALSE;
+		}
+		Free(src);
+		Free(dst);
+	}
+	if (!res)
+		return FALSE;
+	if (sizeof(binary_limine_hdd_bin_data))
+		return LimineMHDIns(boot_let); //Also writes Limine.CONF.
+	"Limine HDD MBR not available: UEFI boot only.\n";
+	return LimineCFGMake(boot_let);
+}

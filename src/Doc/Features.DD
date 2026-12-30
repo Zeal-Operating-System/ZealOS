@@ -16,7 +16,7 @@
 
 * Keyboard & Mouse support.
 
-* AHCI ATA hard drives, support for $FG,2$FAT32$FG$ and $LK,"RedSea",A="FI:::/Doc/RedSea.DD"$ file systems.
+* AHCI ATA hard drives, support for $FG,2$FAT32$FG$, $LK,"RedSea",A="FI:::/Doc/RedSea.DD"$ and $LK,"ext2",A="FI:::/Doc/Ext2.DD"$ file systems.
 
 * AHCI ATAPI $FG,2$CD/DVD$FG$ drives, support for $FG,2$ISO9660$FG$ and $LK,"RedSea",A="FI:::/Doc/RedSea.DD"$ file systems.  Can make bootable ISO files so you can roll-your-own distro's.
 

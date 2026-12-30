@@ -312,6 +312,7 @@ public extern	U0		 BlkDevsRelease();
 public extern	U0		 BlkDevRep();
 public extern	Bool	 BlkRead(     CDrive *drive, U8 *buf, I64 blk, I64 count);
 public extern	Bool	 BlkWrite(    CDrive *drive, U8 *buf, I64 blk, I64 count);
+public extern	U0		 BlkFlush(    CDrive *drive);
 public extern	U0		 BlkWriteZero(CDrive *drive, I64 blk, I64 count);
 public extern	I64		 Clus2Blk(    CDrive *drive, I64 c);
 public extern	I64		 ClusAlloc(   CDrive *drive, I64 c=0, I64 count=1, Bool contiguous=FALSE);
@@ -368,6 +369,7 @@ extern			I64				 AHCIPortSignatureGet(I64 port_num);
 extern			I64				 AHCIAtaBlksRW(		CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write);
 extern			I64				 AHCIAtaBlksRead(	CBlkDev *bd, U8 *buf, I64 blk, I64 count);
 extern 			I64				 AHCIAtaBlksWrite(	CBlkDev *bd, U8 *buf, I64 blk, I64 count);
+extern			U0				 AHCIAtaFlush(		CBlkDev *bd);
 extern			I64				 AHCIAtapiBlksRead(	CBlkDev *bd, U8 *buf, I64 blk, I64 count);
 extern			Bool			 AHCIAtapiStartStop(CBlkDev *bd, Bool start);
 extern			Bool			 AHCIAtapiBlank(CBlkDev *bd, Bool minimal=TRUE);
@@ -433,6 +435,10 @@ public extern	Bool	 DriveEnable(U8 drv_let, Bool val);
 
 #help_index "Install;File/Cmd Line (Typically);Cmd Line (Typically);"
 public extern U0 Format(U8 drv_let, Bool quick=TRUE, Bool confirm=TRUE, I64 type=FSt_FAT32);
+public extern Bool Ext2Format(U8 drv_let, Bool quick=TRUE);
+public extern I64 Ext2CheckDisk(U8 drv_let, Bool fix=FALSE);
+public extern I64 Ext2UnusedDriveSpace(U8 drv_let=0);
+public extern U8 *Ext2BlkBmpRead(U8 drv_let, I64 *_blks);
 
 #help_index "Install;Memory/BlkPool"
 public extern I64 Scale2Mem(I64 min, I64 max, I64 limit=2*1024*1024*1024);

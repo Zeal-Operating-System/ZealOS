@@ -9,6 +9,7 @@ extern class CDC;
 extern class CDirContext;
 extern class CDoc;
 extern class CFile;
+extern class CExt2Info;
 extern class CHashClass;
 extern class CHashFun;
 extern class CHeapCtrl;
@@ -3055,6 +3056,7 @@ class CAtapiModeWriteList
 #define ATA_WRITE_MULTI 		0xC5
 #define ATA_WRITE_MULTI_EXT 	0x39
 #define ATA_WRITE_DMA_EXT		0x35
+#define ATA_FLUSH_CACHE_EXT 	0xEA
 #define ATA_IDENTIFY			0xEC
 #define ATA_IDENTIFY_PACKET		0xA1 // IDENTIFY PACKET DEVICE, mirror of ATA_IDENTIFY for ATAPI
 
@@ -3452,7 +3454,8 @@ public class CBlkDev
 #define FSt_LINUX		5 //Not Supported
 #define FSt_SWAP		6 //Not Supported
 #define FSt_UNKNOWN 	7
-#define FSt_TYPES_NUM 	8
+#define FSt_EXT2		8 //Supported (ext2, see $LK,"::/Kernel/BlkDev/FileSysExt2.ZC"$)
+#define FSt_TYPES_NUM 	9
 #define FSG_TYPE_MASK 	0x7FFF
 //File system type flags
 #define FStf_DISABLE	15
@@ -3502,6 +3505,7 @@ public class CDrive
 						 cur_fat_blk_num;
 	U32					*cur_fat_blk;
 	CFreeList			*next_free, *last_free;
+	CExt2Info			*ext2;
 };
 
 #define DISK_CACHE_HASH_SIZE		0x2000
@@ -3568,7 +3572,8 @@ public class CFile //See $LK,"::/Demo/Disk/DataBase.ZC"$.
 	CDirEntry	 de;
 	CDrive		*drive;
 	I64			 fblk_num, clus, file_clus_num, max_blk;
-	U8			*clus_buf;
+	U8			*clus_buf; //ext2: the whole file, see $LK,"FOpen",A="MN:FOpen"$().
+	I64			 buf_size; //ext2: bytes allocated at clus_buf.
 };
 
 #help_index "Memory/Heap"

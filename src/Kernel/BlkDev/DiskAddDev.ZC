@@ -150,6 +150,7 @@ I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free
 									drive->prt_num = num;
 									res++;
 									drive->fs_type = FSt_LINUX;
+									Ext2Init(drive); //Becomes FSt_EXT2 if it is usable ext2.
 									break;
 
 								case MBR_PT_SWAP:

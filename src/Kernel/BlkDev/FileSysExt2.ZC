@@ -1,0 +1,2089 @@
+//ext2 file system. See $LK,"::/Doc/Ext2.DD"$.
+//Revision 0 and 1, 1K-4K blocks, direct/indirect/double/triple indirect blocks,
+//linear and hash-indexed (read as linear) directories.
+//Writes replace whole files; a directory that gets modified loses its hash index (EXT2_INDEX_FL).
+
+#define EXT2_SUPER_MAGIC			0xEF53
+#define EXT2_ROOT_INO				2
+#define EXT2_VALID_FS				1 //s_state: cleanly unmounted / not being written
+#define EXT2_GOOD_OLD_REV			0
+#define EXT2_GOOD_OLD_FIRST_INO		11
+#define EXT2_GOOD_OLD_INODE_SIZE	128
+#define EXT2_NDIR_BLOCKS			12
+#define EXT2_IND_BLOCK				12
+#define EXT2_DIND_BLOCK				13
+#define EXT2_TIND_BLOCK				14
+#define EXT2_N_BLOCKS				15
+
+#define EXT2_FEATURE_COMPAT_HAS_JOURNAL		0x0004
+#define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
+#define EXT2_FEATURE_COMPAT_RESIZE_INODE	0x0010
+#define EXT2_FEATURE_COMPAT_DIR_INDEX		0x0020
+#define EXT2_FEATURE_INCOMPAT_FILETYPE		0x0002
+#define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER	0x0001
+#define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	0x0002
+
+#define EXT2_INCOMPAT_SUPPORTED	(EXT2_FEATURE_INCOMPAT_FILETYPE)
+#define EXT2_RO_COMPAT_SUPPORTED (EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT2_FEATURE_RO_COMPAT_LARGE_FILE)
+
+#define EXT2_S_IFMT		0xF000
+#define EXT2_S_IFDIR	0x4000
+#define EXT2_S_IFREG	0x8000
+
+#define EXT2_MODE_WRITE	0x92 //Write bits for user, group, other
+
+#define EXT2_FT_REG_FILE	1
+#define EXT2_FT_DIR			2
+
+#define EXT2_INDEX_FL		0x1000
+
+class CExt2SuperBlk //1024 bytes at byte 1024 of the partition.
+{
+	U32 s_inodes_count,
+		s_blocks_count,
+		s_r_blocks_count,
+		s_free_blocks_count,
+		s_free_inodes_count,
+		s_first_data_block,
+		s_log_block_size,
+		s_log_frag_size,
+		s_blocks_per_group,
+		s_frags_per_group,
+		s_inodes_per_group,
+		s_mtime,
+		s_wtime;
+	U16 s_mnt_count;
+	I16 s_max_mnt_count;
+	U16 s_magic,
+		s_state,
+		s_errors,
+		s_minor_rev_level;
+	U32 s_lastcheck,
+		s_checkinterval,
+		s_creator_os,
+		s_rev_level;
+	U16 s_def_resuid,
+		s_def_resgid;
+//Revision 1 (EXT2_DYNAMIC_REV) only:
+	U32 s_first_ino;
+	U16 s_inode_size,
+		s_block_group_nr;
+	U32 s_feature_compat,
+		s_feature_incompat,
+		s_feature_ro_compat;
+	U8	s_uuid[16],
+		s_volume_name[16],
+		s_last_mounted[64];
+	U32 s_algo_bitmap;
+	U8	s_prealloc_blocks,
+		s_prealloc_dir_blocks;
+	U16 s_reserved_gdt_blocks;
+	U8	reserved[816];
+};
+
+class CExt2GroupDesc //32 bytes
+{
+	U32 bg_block_bitmap,
+		bg_inode_bitmap,
+		bg_inode_table;
+	U16 bg_free_blocks_count,
+		bg_free_inodes_count,
+		bg_used_dirs_count,
+		bg_pad;
+	U8	bg_reserved[12];
+};
+
+class CExt2Inode //First 128 bytes of an inode. s_inode_size can be larger.
+{
+	U16 i_mode,
+		i_uid;
+	U32 i_size,
+		i_atime,
+		i_ctime,
+		i_mtime,
+		i_dtime;
+	U16 i_gid,
+		i_links_count;
+	U32 i_blocks, //512-byte units
+		i_flags,
+		i_osd1,
+		i_block[EXT2_N_BLOCKS],
+		i_generation,
+		i_file_acl,
+		i_size_high, //i_dir_acl in revision 0
+		i_faddr;
+	U8	i_osd2[12];
+};
+
+class CExt2DirEntry //Variable length, header only.
+{
+	U32 inode;
+	U16 rec_len;
+	U8	name_len,
+		file_type; //High byte of a 16-bit name_len without the filetype feature.
+}; //Name follows the 8-byte header.
+
+class CExt2Info //Per-drive state, see $LK,"Ext2Init",A="MN:Ext2Init"$().
+{
+	CExt2SuperBlk	 sb;
+	CExt2GroupDesc	*gdt;
+	I64				 blk_size,
+					 sects_per_blk,
+					 ptrs_per_blk,
+					 groups,
+					 inode_size,
+					 first_ino,
+					 gdt_blks,
+					 bmp_blk;	//Block number cached in bmp, 0 = none.
+	U8				*bmp;		//One cached bitmap block (write support).
+	Bool			 filetype,
+					 large_file,
+					 read_only,
+					 bmp_dirty,
+					 state_marked; //s_state on disk is "not clean" until Ext2MetaFlush.
+};
+
+class CExt2Map //Indirect block cache for sequential block mapping.
+{
+	I64  blk[3];
+	U32 *buf[3];
+};
+
+CExt2Info *Ext2Info(CDrive *drive)
+{
+	return drive->ext2;
+}
+
+U0 Ext2InfoSet(CDrive *drive, CExt2Info *info)
+{
+	drive->ext2 = info;
+}
+
+Bool Ext2BlkRead(CDrive *drive, U8 *buf, I64 blk, I64 count)
+{//Read count ext2 blocks starting at ext2 block blk.
+	CExt2Info *info = Ext2Info(drive);
+
+	return BlkRead(drive, buf, drive->drv_offset + blk * info->sects_per_blk, count * info->sects_per_blk);
+}
+
+Bool Ext2SuperBlkRead(CDrive *drive, CExt2SuperBlk *sb)
+{//Read the superblock: byte 1024 of the partition = sectors 2 and 3.
+	return BlkRead(drive, sb, drive->drv_offset + 2, 2);
+}
+
+Bool Ext2SuperBlkCheck(CDrive *drive, CExt2SuperBlk *sb)
+{//Is this an ext2 superblock we can use? The sizes are checked because a damaged superblock must not
+//crash the system when the drive gets mounted.
+	I64 bs, isize;
+
+	if (sb->s_magic != EXT2_SUPER_MAGIC || sb->s_log_block_size > 2)
+		return FALSE;
+	bs = 1024 << sb->s_log_block_size;
+	if (sb->s_rev_level == EXT2_GOOD_OLD_REV)
+		isize = EXT2_GOOD_OLD_INODE_SIZE;
+	else
+	{
+		if (sb->s_feature_incompat & ~EXT2_INCOMPAT_SUPPORTED)
+			return FALSE;
+		isize = sb->s_inode_size;
+	}
+	if (!(EXT2_GOOD_OLD_INODE_SIZE <= isize <= bs) || isize & (isize - 1))
+		return FALSE;
+	if (!(8 <= sb->s_blocks_per_group <= 8 * bs) || sb->s_blocks_per_group & 7 ||
+			!(1 <= sb->s_inodes_per_group <= 8 * bs) || !sb->s_inodes_count)
+		return FALSE;
+	if (sb->s_first_data_block > 1 || sb->s_blocks_count <= sb->s_first_data_block)
+		return FALSE;
+
+	return sb->s_blocks_count * bs >> BLK_SIZE_BITS <= drive->size;
+}
+
+Bool Ext2GroupsCheck(CExt2Info *info)
+{//Do all group descriptors point inside the file system, and are there enough groups for the inodes?
+	I64				 g, itb, blocks = info->sb.s_blocks_count, first = info->sb.s_first_data_block;
+	CExt2GroupDesc	*gd;
+
+	if (info->sb.s_inodes_count > info->groups * info->sb.s_inodes_per_group)
+		return FALSE;
+	itb = (info->sb.s_inodes_per_group * info->inode_size + info->blk_size - 1) / info->blk_size;
+	for (g = 0; g < info->groups; g++)
+	{
+		gd = &info->gdt[g];
+		if (!(first < gd->bg_block_bitmap < blocks) || !(first < gd->bg_inode_bitmap < blocks) ||
+				!(first < gd->bg_inode_table <= blocks - itb))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+Bool Ext2Probe(CDrive *drive)
+{//Is there an ext2 superblock we can use? Doesn't change the drive.
+	CExt2SuperBlk *sb = MAlloc(sizeof(CExt2SuperBlk));
+	Bool res = FALSE;
+
+	try
+	{
+		if (Ext2SuperBlkRead(drive, sb))
+			res = Ext2SuperBlkCheck(drive, sb);
+	}
+	catch
+		Fs->catch_except = TRUE;
+	Free(sb);
+
+	return res;
+}
+
+U0 Ext2Free(CDrive *drive)
+{
+	CExt2Info *info = Ext2Info(drive);
+
+	if (info)
+	{
+		Free(info->gdt);
+		Free(info->bmp);
+		Free(info);
+		Ext2InfoSet(drive, NULL);
+	}
+}
+
+Bool Ext2Init(CDrive *drive)
+{//Load superblock and group descriptors. Returns FALSE (drive unchanged) if not usable ext2.
+	CExt2Info		*info;
+	CExt2SuperBlk	*sb;
+	I64				 gdt_blks;
+
+	if (!Ext2Probe(drive))
+		return FALSE;
+	Ext2Free(drive);
+	info = SysCAlloc(sizeof(CExt2Info));
+	sb = &info->sb;
+	Ext2SuperBlkRead(drive, sb);
+	info->blk_size		= 1024 << sb->s_log_block_size;
+	info->sects_per_blk	= info->blk_size >> BLK_SIZE_BITS;
+	info->ptrs_per_blk	= info->blk_size >> 2;
+	info->groups		= (sb->s_blocks_count - sb->s_first_data_block + sb->s_blocks_per_group - 1) /
+						  sb->s_blocks_per_group;
+	if (sb->s_rev_level == EXT2_GOOD_OLD_REV)
+	{
+		info->inode_size	= EXT2_GOOD_OLD_INODE_SIZE;
+		info->first_ino		= EXT2_GOOD_OLD_FIRST_INO;
+	}
+	else
+	{
+		info->inode_size	= sb->s_inode_size;
+		info->first_ino		= sb->s_first_ino;
+		info->filetype		= ToBool(sb->s_feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE);
+		info->large_file	= ToBool(sb->s_feature_ro_compat & EXT2_FEATURE_RO_COMPAT_LARGE_FILE);
+		if (sb->s_feature_ro_compat & ~EXT2_RO_COMPAT_SUPPORTED ||
+				sb->s_feature_compat & EXT2_FEATURE_COMPAT_HAS_JOURNAL)
+			info->read_only = TRUE;
+	}
+	gdt_blks = (info->groups * sizeof(CExt2GroupDesc) + info->blk_size - 1) / info->blk_size;
+	info->gdt = SysCAlloc(gdt_blks * info->blk_size);
+	info->gdt_blks = gdt_blks;
+	info->bmp = SysMAlloc(info->blk_size);
+	Ext2InfoSet(drive, info);
+	if (sb->s_first_data_block + 1 + gdt_blks > sb->s_blocks_count ||
+			!Ext2BlkRead(drive, info->gdt, sb->s_first_data_block + 1, gdt_blks) || !Ext2GroupsCheck(info))
+	{
+		Ext2Free(drive);
+		return FALSE;
+	}
+	drive->root_clus	= EXT2_ROOT_INO;
+	drive->spc			= info->sects_per_blk;
+	drive->fs_type		= FSt_EXT2;
+
+	return TRUE;
+}
+
+Bool Ext2InodeRead(CDrive *drive, I64 ino, CExt2Inode *res)
+{//Read the first 128 bytes of inode ino (1-based).
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 group, idx, byte, sect;
+	U8			*buf;
+
+	MemSet(res, 0, sizeof(CExt2Inode));
+	if (!(1 <= ino <= info->sb.s_inodes_count))
+		return FALSE;
+	group	= (ino - 1) / info->sb.s_inodes_per_group;
+	idx		= (ino - 1) % info->sb.s_inodes_per_group;
+	byte	= idx * info->inode_size;
+	sect	= drive->drv_offset + info->gdt[group].bg_inode_table * info->sects_per_blk + byte >> BLK_SIZE_BITS;
+	buf		= MAlloc(BLK_SIZE);
+	if (!BlkRead(drive, buf, sect, 1))
+	{
+		Free(buf);
+		return FALSE;
+	}
+	MemCopy(res, buf + byte & (BLK_SIZE - 1), sizeof(CExt2Inode));
+	Free(buf);
+
+	return TRUE;
+}
+
+I64 Ext2InodeSize(CDrive *drive, CExt2Inode *inode)
+{
+	I64 size = inode->i_size;
+
+	if (inode->i_mode & EXT2_S_IFMT == EXT2_S_IFREG && Ext2Info(drive)->large_file)
+		size |= inode->i_size_high << 32;
+
+	return size;
+}
+
+U0 Ext2MapInit(CExt2Map *map)
+{
+	MemSet(map, 0, sizeof(CExt2Map));
+}
+
+U0 Ext2MapFree(CExt2Map *map)
+{
+	Free(map->buf[0]);
+	Free(map->buf[1]);
+	Free(map->buf[2]);
+	Ext2MapInit(map);
+}
+
+I64 Ext2MapPtr(CDrive *drive, CExt2Map *map, I64 level, I64 blk, I64 idx)
+{//Entry idx of indirect block blk, cached per level. 0 = hole.
+	CExt2Info *info = Ext2Info(drive);
+
+	if (!blk)
+		return 0;
+	if (!map->buf[level])
+		map->buf[level] = MAlloc(info->blk_size);
+	if (map->blk[level] != blk)
+	{
+		map->blk[level] = 0;
+		if (!Ext2BlkRead(drive, map->buf[level], blk, 1))
+			throw('Ext2');
+		map->blk[level] = blk;
+	}
+	return map->buf[level][idx];
+}
+
+I64 Ext2BlkMap(CDrive *drive, CExt2Inode *inode, I64 lblk, CExt2Map *map)
+{//File block lblk to disk block. 0 = hole.
+	I64 per = Ext2Info(drive)->ptrs_per_blk, b;
+
+	if (lblk < EXT2_NDIR_BLOCKS)
+		return inode->i_block[lblk];
+	lblk -= EXT2_NDIR_BLOCKS;
+	if (lblk < per)
+		return Ext2MapPtr(drive, map, 0, inode->i_block[EXT2_IND_BLOCK], lblk);
+	lblk -= per;
+	if (lblk < per * per)
+	{
+		b = Ext2MapPtr(drive, map, 1, inode->i_block[EXT2_DIND_BLOCK], lblk / per);
+		return Ext2MapPtr(drive, map, 0, b, lblk % per);
+	}
+	lblk -= per * per;
+	if (lblk < per * per * per)
+	{
+		b = Ext2MapPtr(drive, map, 2, inode->i_block[EXT2_TIND_BLOCK], lblk / (per * per));
+		b = Ext2MapPtr(drive, map, 1, b, lblk / per % per);
+		return Ext2MapPtr(drive, map, 0, b, lblk % per);
+	}
+	throw('Ext2');
+	return 0;
+}
+
+U8 *Ext2InodeDataRead(CDrive *drive, CExt2Inode *inode, I64 *_size=NULL)
+{//Read all of an inode's data into a new NUL-terminated buffer. Holes read as zeros.
+	CExt2Info	*info = Ext2Info(drive);
+	CExt2Map	 map;
+	I64			 size = Ext2InodeSize(drive, inode), blks, lblk, pblk, run;
+	U8			*buf;
+	Bool		 ok = TRUE;
+
+	blks = (size + info->blk_size - 1) / info->blk_size;
+	buf = MAlloc(blks * info->blk_size + 1);
+	Ext2MapInit(&map);
+	try
+	{
+		lblk = 0;
+		while (lblk < blks)
+		{
+			pblk = Ext2BlkMap(drive, inode, lblk, &map);
+			if (!pblk)
+			{
+				MemSet(buf + lblk * info->blk_size, 0, info->blk_size);
+				lblk++;
+			}
+			else
+			{//Read runs of consecutive disk blocks with one call.
+				run = 1;
+				while (lblk + run < blks && Ext2BlkMap(drive, inode, lblk + run, &map) == pblk + run)
+					run++;
+				if (!Ext2BlkRead(drive, buf + lblk * info->blk_size, pblk, run))
+					throw('Ext2');
+				lblk += run;
+			}
+		}
+	}
+	catch
+	{
+		Fs->catch_except = TRUE;
+		ok = FALSE;
+	}
+	Ext2MapFree(&map);
+	if (!ok)
+	{
+		Free(buf);
+		if (_size)
+			*_size = 0;
+		return NULL;
+	}
+	buf[size] = 0;
+	if (_size)
+		*_size = size;
+
+	return buf;
+}
+
+CDate Ext2Unix2CDate(I64 t)
+{//Unix seconds to CDate. See $LK,"Date2Struct",A="MN:Date2Struct"$().
+	CDate cdt;
+
+	cdt.date = YearStartDate(1970) + t / 86400;
+	cdt.time = (t % 86400) << 32 / 86400; //<< binds tighter than % and /.
+
+	return cdt;
+}
+
+Bool Ext2DirEntryNext(CDrive *drive, U8 *dir, I64 dir_size, I64 *_pos, I64 *_ino, U8 *name, I64 *_ftype)
+{//Iterate a directory buffer. Returns FALSE at the end. name gets a NUL-terminated copy,
+//or "" if the name doesn't fit a $LK,"CDirEntry",A="MN:CDirEntry"$ (caller should skip it).
+	CExt2DirEntry	*de;
+	I64				 pos = *_pos, len;
+
+	while (pos + 8 <= dir_size)
+	{
+		de = dir + pos;
+		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
+			return FALSE; //Corrupt record.
+		pos += de->rec_len;
+		if (de->inode)
+		{
+			if (Ext2Info(drive)->filetype)
+			{
+				len = de->name_len;
+				*_ftype = de->file_type;
+			}
+			else
+			{
+				len = de->name_len | de->file_type << 8;
+				*_ftype = 0;
+			}
+			if (len < CDIR_FILENAME_LEN)
+			{
+				MemCopy(name, de(U8 *) + sizeof(CExt2DirEntry), len);
+				name[len] = 0;
+			}
+			else
+				*name = 0;
+			*_ino = de->inode;
+			*_pos = pos;
+			return TRUE;
+		}
+	}
+	*_pos = pos;
+
+	return FALSE;
+}
+
+Bool Ext2CDirFill(CDrive *drive, CDirEntry *tmpde, I64 ino, U8 *name)
+{//Fill a CDirEntry from inode ino. FALSE for unsupported file types.
+	CExt2Inode inode;
+
+	MemSet(tmpde, 0, sizeof(CDirEntry));
+	if (!Ext2InodeRead(drive, ino, &inode))
+		return FALSE;
+	switch (inode.i_mode & EXT2_S_IFMT)
+	{
+		case EXT2_S_IFDIR:
+			tmpde->attr = RS_ATTR_DIR;
+			break;
+		case EXT2_S_IFREG:
+			tmpde->attr = 0;
+			break;
+		default:
+			return FALSE; //Symlinks, devices, etc.
+	}
+	if (!(inode.i_mode & EXT2_MODE_WRITE)) //No write permission for anyone.
+		tmpde->attr |= RS_ATTR_READ_ONLY;
+	StrCopy(tmpde->name, name);
+	tmpde->clus		= ino;
+	tmpde->size		= Ext2InodeSize(drive, &inode);
+	tmpde->datetime	= Ext2Unix2CDate(inode.i_mtime);
+
+	return TRUE;
+}
+
+U8 *Ext2DirRead(CDrive *drive, I64 dir_ino, I64 *_size)
+{//Read a directory's contents. NULL if not a directory.
+	CExt2Inode inode;
+
+	*_size = 0;
+	if (!Ext2InodeRead(drive, dir_ino, &inode) || inode.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR)
+		return NULL;
+
+	return Ext2InodeDataRead(drive, &inode, _size);
+}
+
+I64 Ext2DirNameLen(CDrive *drive, CExt2DirEntry *de)
+{
+	if (Ext2Info(drive)->filetype)
+		return de->name_len;
+	return de->name_len | de->file_type << 8;
+}
+
+I64 Ext2NameFind(CDrive *drive, I64 dir_ino, U8 *name, I64 len)
+{//Inode number of any kind of entry in a directory, also those that are not listed. 0 if not found.
+	CExt2DirEntry	*de;
+	I64				 dir_size, pos = 0, res = 0;
+	U8				*dir;
+
+	if (!(dir = Ext2DirRead(drive, dir_ino, &dir_size)))
+		return 0;
+	while (pos + 8 <= dir_size)
+	{
+		de = dir + pos;
+		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
+			break;
+		if (de->inode && Ext2DirNameLen(drive, de) == len && 8 + len <= de->rec_len &&
+				!MemCompare(de(U8 *) + sizeof(CExt2DirEntry), name, len))
+		{
+			res = de->inode;
+			break;
+		}
+		pos += de->rec_len;
+	}
+	Free(dir);
+
+	return res;
+}
+
+Bool Ext2FileFind(CDrive *drive, I64 cur_dir_clus, U8 *name, CDirEntry *_res, I64 fuf_flags=0)
+{//$LK,"FUF_JUST_DIRS",A="MN:FUF_JUST_DIRS"$, $LK,"FUF_JUST_FILES",A="MN:FUF_JUST_FILES"$. cur_dir_clus is the directory's inode number.
+	Bool	 res = FALSE, unlock;
+	U8		*dir = NULL, dname[CDIR_FILENAME_LEN], ename[CDIR_FILENAME_LEN];
+	I64		 dir_size, pos = 0, ino, ftype;
+
+	if (fuf_flags & ~FUG_FILE_FIND)
+		throw('FUF');
+	MemSet(_res, 0, sizeof(CDirEntry));
+	DriveCheck(drive);
+	if (drive->fs_type != FSt_EXT2)
+		PrintErr("Not ext2 Drive\n");
+	else if (!FileNameCheck(name))
+		PrintErr("Invalid FileName: \"%s\".\n", name);
+	else
+		try
+		{
+			StrCopy(dname, name);
+			unlock = DriveLock(drive);
+			if (dir = Ext2DirRead(drive, cur_dir_clus, &dir_size))
+				while (Ext2DirEntryNext(drive, dir, dir_size, &pos, &ino, ename, &ftype))
+					if (*ename && !StrCompare(dname, ename) && Ext2CDirFill(drive, _res, ino, ename))
+					{
+						if (!(fuf_flags & FUF_JUST_DIRS && !(_res->attr & RS_ATTR_DIR)) &&
+								!(fuf_flags & FUF_JUST_FILES && _res->attr & RS_ATTR_DIR))
+							res = TRUE;
+						else
+							MemSet(_res, 0, sizeof(CDirEntry));
+						break;
+					}
+			Free(dir);
+			if (unlock)
+				DriveUnlock(drive);
+		}
+		catch
+		{
+			Free(dir);
+			if (unlock)
+				DriveUnlock(drive);
+		}
+
+	return res;
+}
+
+U8 *Ext2FileRead(CDrive *drive, U8 *cur_dir, U8 *filename, I64 *_size, I64 *_attr)
+{
+	U8			*buf = NULL;
+	CDirEntry	 de;
+	CExt2Inode	 inode;
+	I64			 cur_dir_clus;
+
+	DriveCheck(drive);
+	*_size = 0;
+	*_attr = 0;
+	if (drive->fs_type != FSt_EXT2)
+		PrintErr("Not ext2 Drive\n");
+	else
+		try
+		{
+			DriveLock(drive);
+			cur_dir_clus = Name2DirClus(drive, cur_dir);
+			if (Ext2FileFind(drive, cur_dir_clus, filename, &de, FUF_JUST_FILES) &&
+					Ext2InodeRead(drive, de.clus, &inode) &&
+					(buf = Ext2InodeDataRead(drive, &inode, _size)))
+				*_attr = FileAttr(de.name, de.attr);
+			DriveUnlock(drive);
+		}
+		catch
+			DriveUnlock(drive);
+
+	return buf;
+}
+
+Bool Ext2Cd(U8 *name, I64 cur_dir_clus)
+{
+	CDirEntry de;
+
+	if (Fs->cur_dv->fs_type != FSt_EXT2)
+		PrintErr("Not ext2 Drive\n");
+	else if (Ext2FileFind(Fs->cur_dv, cur_dir_clus, name, &de, FUF_JUST_DIRS))
+		return TRUE;
+	else
+		PrintErr("File not found: \"%s\".\n", name);
+
+	return FALSE;
+}
+
+CDirEntry *Ext2FilesFind(U8 *files_find_mask, I64 fuf_flags, CDirEntry *parent=NULL, I64 *_dir_size=NULL)
+{//Directory listing of Fs->cur_dir, see $LK,"FilesFind",A="MN:FilesFind"$().
+	CDrive		*drive = Fs->cur_dv;
+	U8			*dir = NULL, name[CDIR_FILENAME_LEN];
+	I64			 dir_size = 0, sub_dir_size, pos = 0, ino, ftype, cur_dir_clus;
+	CDirEntry	*res = NULL, *tmpde;
+
+	if (fuf_flags & ~FUG_FILES_FIND)
+		throw('FUF');
+	try
+	{
+		DriveLock(drive);
+		cur_dir_clus = Name2DirClus(drive, Fs->cur_dir);
+		dir = Ext2DirRead(drive, cur_dir_clus, &dir_size);
+		while (dir && Ext2DirEntryNext(drive, dir, dir_size, &pos, &ino, name, &ftype))
+		{//Names that are too long ("") or not valid ZealOS names are skipped.
+			if (*name && FileNameCheck(name))
+			{
+				tmpde = MAlloc(sizeof(CDirEntry));
+				if (!Ext2CDirFill(drive, tmpde, ino, name))
+					DirEntryDel(tmpde);
+				else
+				{
+					tmpde->parent = parent;
+					if (Bt(&fuf_flags, FUf_RECURSE) && tmpde->attr & RS_ATTR_DIR && *tmpde->name != '.')
+					{
+						tmpde->next = res;
+						res = tmpde;
+						tmpde->full_name = DirNameAbs(tmpde->name);
+						DriveUnlock(drive);
+						if (Cd(tmpde->name))
+						{
+							tmpde->sub = Ext2FilesFind(files_find_mask, fuf_flags, tmpde, &sub_dir_size);
+							tmpde->size = sub_dir_size;
+							Cd("..");
+						}
+						DriveLock(drive);
+					}
+					else
+					{
+						tmpde->full_name = FileNameAbs(tmpde->name);
+						if ((tmpde->attr & RS_ATTR_DIR || !Bt(&fuf_flags, FUf_JUST_DIRS)) &&
+								!(Bt(&fuf_flags, FUf_RECURSE) && *tmpde->name == '.' && tmpde->attr & RS_ATTR_DIR) &&
+								FilesFindMatch(tmpde->full_name, files_find_mask, fuf_flags))
+						{
+							tmpde->next = res;
+							res = tmpde;
+						}
+						else
+							DirEntryDel(tmpde);
+					}
+				}
+			}
+		}
+		Free(dir);
+		DriveUnlock(drive);
+	}
+	catch
+	{
+		Free(dir);
+		DriveUnlock(drive);
+	}
+	if (_dir_size)
+		*_dir_size = dir_size;
+
+	return res;
+}
+
+//------------------------------------------------------------------------------------------------
+//Write support. Group descriptors and the superblock are kept in memory (info->gdt, info->sb) and
+//written by $LK,"Ext2MetaFlush",A="MN:Ext2MetaFlush"$() at the end of each operation, together with the cached bitmap block.
+//Only the primary superblock and descriptors are updated, like Linux does for free counts.
+
+#define EXT2_MODE_FILE		0x81A4 //Regular file rw-r--r--
+#define EXT2_MODE_DIR		0x41ED //Directory rwxr-xr-x
+#define EXT2_XATTR_MAGIC	0xEA020000
+
+class CExt2BlkList //Growable list of block numbers.
+{
+	I64 *b;
+	I64	 n;
+	I64	 cap;
+};
+
+U0 Ext2ListAdd(CExt2BlkList *l, I64 b)
+{
+	I64 *tmp;
+
+	if (l->n == l->cap)
+	{
+		l->cap = MaxI64(64, l->cap * 2);
+		tmp = MAlloc(l->cap * sizeof(I64));
+		MemCopy(tmp, l->b, l->n * sizeof(I64));
+		Free(l->b);
+		l->b = tmp;
+	}
+	l->b[l->n] = b;
+	l->n++;
+}
+
+U0 Ext2StateMark(CDrive *drive)
+{//Before the first write of an operation, mark the volume "not clean" on disk, so a crash half way
+//makes e2fsck check it. $LK,"Ext2MetaFlush",A="MN:Ext2MetaFlush"$() marks it clean again. A volume that was
+//not clean when mounted stays so (only e2fsck clears it).
+//$LK,"BlkFlush",A="MN:BlkFlush"$() because a disk writes its cache in any order: the mark must be there first.
+	CExt2Info *info = Ext2Info(drive);
+
+	if (!info->state_marked && info->sb.s_state & EXT2_VALID_FS)
+	{
+		info->sb.s_state &= ~EXT2_VALID_FS;
+		BlkWrite(drive, &info->sb, drive->drv_offset + 2, 2);
+		BlkFlush(drive);
+		info->state_marked = TRUE;
+	}
+}
+
+U0 Ext2OpAbort(CDrive *drive)
+{//An operation was cut short by an exception: leave the volume "not clean" for good, so that the
+//next successful operation doesn't hide it from e2fsck.
+	CExt2Info *info = Ext2Info(drive);
+
+	if (info)
+	{
+		info->sb.s_state &= ~EXT2_VALID_FS;
+		info->state_marked = FALSE;
+	}
+}
+
+Bool Ext2BlkWrite(CDrive *drive, U8 *buf, I64 blk, I64 count)
+{//Write count ext2 blocks starting at ext2 block blk.
+	CExt2Info *info = Ext2Info(drive);
+
+	Ext2StateMark(drive);
+	return BlkWrite(drive, buf, drive->drv_offset + blk * info->sects_per_blk, count * info->sects_per_blk);
+}
+
+I64 Ext2CDate2Unix(CDate cdt)
+{//CDate to Unix seconds (U32 range). CDate is UTC if local_time_offset is set (see $LK,"Now",A="MN:Now"$).
+	I64 t = (cdt.date - YearStartDate(1970)) * 86400 + (cdt.time * 86400) >> 32;
+
+	if (t < 0)
+		return 0;
+	if (t > 0xFFFFFFFF)
+		return 0xFFFFFFFF;
+	return t;
+}
+
+I64 Ext2Now()
+{
+	return Ext2CDate2Unix(Now);
+}
+
+U0 Ext2BmpFlush(CDrive *drive)
+{
+	CExt2Info *info = Ext2Info(drive);
+
+	if (info->bmp_dirty)
+	{
+		Ext2BlkWrite(drive, info->bmp, info->bmp_blk, 1);
+		info->bmp_dirty = FALSE;
+	}
+}
+
+U8 *Ext2BmpGet(CDrive *drive, I64 blk)
+{//Bitmap block blk through the one-block cache. Set info->bmp_dirty after changing it.
+	CExt2Info *info = Ext2Info(drive);
+
+	if (info->bmp_blk != blk)
+	{
+		Ext2BmpFlush(drive);
+		info->bmp_blk = 0;
+		if (!Ext2BlkRead(drive, info->bmp, blk, 1))
+			throw('Ext2');
+		info->bmp_blk = blk;
+	}
+	return info->bmp;
+}
+
+U0 Ext2MetaFlush(CDrive *drive)
+{//Write the cached bitmap, the group descriptor table and the superblock.
+	CExt2Info *info = Ext2Info(drive);
+
+	Ext2BmpFlush(drive);
+	Ext2BlkWrite(drive, info->gdt, info->sb.s_first_data_block + 1, info->gdt_blks);
+	if (info->state_marked)
+	{//Last write of the operation: clean again. (Before the GDT write it would be marked again.)
+		BlkFlush(drive); //Everything else must be on the disk first.
+		info->sb.s_state |= EXT2_VALID_FS;
+		info->state_marked = FALSE;
+	}
+	info->sb.s_wtime = Ext2Now;
+	BlkWrite(drive, &info->sb, drive->drv_offset + 2, 2);
+}
+
+I64 Ext2BlksAlloc(CDrive *drive, I64 goal, I64 count, I64 *res)
+{//First-fit allocation of count blocks, starting in the group of block goal.
+//Block numbers go to res[]. Returns how many were allocated.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2SuperBlk	*sb = &info->sb;
+	I64				 gi, g, g0, i, first, num, n = 0;
+	U8				*bmp;
+
+	g0 = (goal - sb->s_first_data_block) / sb->s_blocks_per_group;
+	if (!(0 <= g0 < info->groups))
+		g0 = 0;
+	for (gi = 0; gi < info->groups && n < count; gi++)
+	{
+		g = (g0 + gi) % info->groups;
+		if (info->gdt[g].bg_free_blocks_count)
+		{
+			first	= sb->s_first_data_block + g * sb->s_blocks_per_group;
+			num		= MinI64(sb->s_blocks_per_group, sb->s_blocks_count - first);
+			bmp		= Ext2BmpGet(drive, info->gdt[g].bg_block_bitmap);
+			i = 0;
+			while (i < num && n < count && info->gdt[g].bg_free_blocks_count)
+			{
+				if (!(i & 7) && bmp[i >> 3] == 0xFF)
+					i += 8;
+				else
+				{
+					if (!Bts(bmp, i))
+					{
+						res[n] = first + i;
+						n++;
+						info->gdt[g].bg_free_blocks_count--;
+						sb->s_free_blocks_count--;
+						info->bmp_dirty = TRUE;
+					}
+					i++;
+				}
+			}
+		}
+	}
+	return n;
+}
+
+U0 Ext2BlksFree(CDrive *drive, I64 *blks, I64 count)
+{//Mark blocks free. Block numbers 0 and out of range are ignored.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2SuperBlk	*sb = &info->sb;
+	I64				 i, b, g;
+	U8				*bmp;
+
+	for (i = 0; i < count; i++)
+		if (sb->s_first_data_block <= blks[i] < sb->s_blocks_count)
+		{
+			b = blks[i] - sb->s_first_data_block;
+			g = b / sb->s_blocks_per_group;
+			bmp = Ext2BmpGet(drive, info->gdt[g].bg_block_bitmap);
+			if (Btr(bmp, b % sb->s_blocks_per_group))
+			{
+				info->gdt[g].bg_free_blocks_count++;
+				sb->s_free_blocks_count++;
+				info->bmp_dirty = TRUE;
+			}
+		}
+}
+
+I64 Ext2InodeAlloc(CDrive *drive, I64 goal_group, Bool is_dir)
+{//Allocate an inode, trying goal_group first. Returns its number, 0 if none is free.
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 gi, g, i, ino, ipg = info->sb.s_inodes_per_group;
+	U8			*bmp;
+
+	for (gi = 0; gi < info->groups; gi++)
+	{
+		g = (goal_group + gi) % info->groups;
+		if (info->gdt[g].bg_free_inodes_count)
+		{
+			bmp = Ext2BmpGet(drive, info->gdt[g].bg_inode_bitmap);
+			for (i = 0; i < ipg; i++)
+			{
+				ino = g * ipg + i + 1;
+				if (ino >= info->first_ino && !Bt(bmp, i))
+				{
+					Bts(bmp, i);
+					info->bmp_dirty = TRUE;
+					info->gdt[g].bg_free_inodes_count--;
+					info->sb.s_free_inodes_count--;
+					if (is_dir)
+						info->gdt[g].bg_used_dirs_count++;
+					return ino;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+U0 Ext2InodeFree(CDrive *drive, I64 ino, Bool is_dir)
+{//Clear inode ino in its bitmap.
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 g = (ino - 1) / info->sb.s_inodes_per_group;
+	U8			*bmp = Ext2BmpGet(drive, info->gdt[g].bg_inode_bitmap);
+
+	if (Btr(bmp, (ino - 1) % info->sb.s_inodes_per_group))
+	{
+		info->bmp_dirty = TRUE;
+		info->gdt[g].bg_free_inodes_count++;
+		info->sb.s_free_inodes_count++;
+		if (is_dir && info->gdt[g].bg_used_dirs_count)
+			info->gdt[g].bg_used_dirs_count--;
+	}
+}
+
+Bool Ext2InodeWrite(CDrive *drive, I64 ino, CExt2Inode *inode, Bool clear=FALSE)
+{//Write the first 128 bytes of inode ino. clear zeroes the whole on-disk inode first (new inodes).
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 group, idx, byte, sect, off;
+	U8			*buf;
+	Bool		 res;
+
+	if (!(1 <= ino <= info->sb.s_inodes_count))
+		return FALSE;
+	group	= (ino - 1) / info->sb.s_inodes_per_group;
+	idx		= (ino - 1) % info->sb.s_inodes_per_group;
+	byte	= idx * info->inode_size;
+	sect	= drive->drv_offset + info->gdt[group].bg_inode_table * info->sects_per_blk + byte >> BLK_SIZE_BITS;
+	off		= byte & (BLK_SIZE - 1);
+	buf		= MAlloc(BLK_SIZE);
+	if (res = BlkRead(drive, buf, sect, 1))
+	{
+		if (clear)
+			MemSet(buf + off, 0, MinI64(info->inode_size, BLK_SIZE - off));
+		MemCopy(buf + off, inode, sizeof(CExt2Inode));
+		Ext2StateMark(drive);
+		res = BlkWrite(drive, buf, sect, 1);
+	}
+	Free(buf);
+
+	return res;
+}
+
+U0 Ext2IndCollect(CDrive *drive, I64 blk, I64 level, CExt2BlkList *l)
+{//Add indirect block blk and every block below it to l. level 0 points at data blocks.
+	CExt2Info	*info = Ext2Info(drive);
+	U32			*ind;
+	I64			 i;
+
+	if (!blk)
+		return;
+	if (!(info->sb.s_first_data_block < blk < info->sb.s_blocks_count))
+		throw('Ext2');
+	ind = MAlloc(info->blk_size);
+	if (!Ext2BlkRead(drive, ind, blk, 1))
+	{
+		Free(ind);
+		throw('Ext2');
+	}
+	for (i = 0; i < info->ptrs_per_blk; i++)
+		if (ind[i])
+		{
+			if (level)
+				Ext2IndCollect(drive, ind[i], level - 1, l);
+			else
+				Ext2ListAdd(l, ind[i]);
+		}
+	Free(ind);
+	Ext2ListAdd(l, blk);
+}
+
+U0 Ext2InodeBlksCollect(CDrive *drive, CExt2Inode *inode, CExt2BlkList *l)
+{//Every data and indirect block of inode (not the extended attribute block).
+	I64 i;
+
+	for (i = 0; i < EXT2_NDIR_BLOCKS; i++)
+		if (inode->i_block[i])
+			Ext2ListAdd(l, inode->i_block[i]);
+	Ext2IndCollect(drive, inode->i_block[EXT2_IND_BLOCK],  0, l);
+	Ext2IndCollect(drive, inode->i_block[EXT2_DIND_BLOCK], 1, l);
+	Ext2IndCollect(drive, inode->i_block[EXT2_TIND_BLOCK], 2, l);
+}
+
+I64 Ext2MetaCount(CDrive *drive, I64 n)
+{//Number of indirect blocks needed to map n data blocks, -1 if too many.
+	I64 per = Ext2Info(drive)->ptrs_per_blk, per2 = per * per, res = 1;
+
+	n -= EXT2_NDIR_BLOCKS;
+	if (n <= 0)
+		return 0;
+	n -= per;
+	if (n <= 0)
+		return res;
+	if (n <= per2)
+		return res + 1 + (n + per - 1) / per;
+	res += 1 + per;
+	n -= per2;
+	if (n <= per2 * per)
+		return res + 1 + (n + per2 - 1) / per2 + (n + per - 1) / per;
+	return -1;
+}
+
+I64 Ext2IndBuild(CDrive *drive, I64 level, I64 *data, I64 count, I64 *meta, I64 *_mi)
+{//Write an indirect block (the next one in meta[]) mapping count data blocks.
+//level 0 = single indirect. Returns the indirect block's number.
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 blk = meta[*_mi], chunk = 1, i;
+	U32			*ind = CAlloc(info->blk_size);
+
+	*_mi += 1;
+	for (i = 0; i < level; i++)
+		chunk *= info->ptrs_per_blk;
+	if (!level)
+		for (i = 0; i < count; i++)
+			ind[i] = data[i];
+	else
+		for (i = 0; i * chunk < count; i++)
+			ind[i] = Ext2IndBuild(drive, level - 1, data + i * chunk, MinI64(chunk, count - i * chunk), meta, _mi);
+	Ext2BlkWrite(drive, ind, blk, 1);
+	Free(ind);
+
+	return blk;
+}
+
+Bool Ext2InodeDataWrite(CDrive *drive, I64 ino, CExt2Inode *inode, U8 *buf, I64 size,
+	CExt2BlkList *_old=NULL)
+{//Replace an inode's data with buf: frees the old blocks, allocates and writes new ones and sets
+//i_block, i_size and i_blocks. Doesn't write the inode. FALSE (nothing changed) if it doesn't fit.
+//With _old, if there is room the old blocks are not freed but returned in *_old: the caller frees
+//them after writing the inode, so a crash never leaves the on-disk inode pointing at reused blocks.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2BlkList	 old;
+	I64				 n, meta, *blks, *data, i, run, full, rem, cnt, goal, mi = 0,
+					 per = info->ptrs_per_blk;
+	U8				*tmp;
+
+	n = (size + info->blk_size - 1) / info->blk_size;
+	if ((meta = Ext2MetaCount(drive, n)) < 0 || size > 0x7FFFFFFF &&
+			(!info->large_file || inode->i_mode & EXT2_S_IFMT != EXT2_S_IFREG))
+	{
+		PrintErr("File too big for this ext2 drive.\n");
+		return FALSE;
+	}
+	MemSet(&old, 0, sizeof(CExt2BlkList));
+	Ext2InodeBlksCollect(drive, inode, &old);
+	if (n + meta > info->sb.s_free_blocks_count + old.n)
+	{
+		Free(old.b);
+		PrintErr("Disk Full\n");
+		return FALSE;
+	}
+	if (_old && n + meta <= info->sb.s_free_blocks_count)
+		MemCopy(_old, &old, sizeof(CExt2BlkList));
+	else
+	{
+		if (_old)
+			MemSet(_old, 0, sizeof(CExt2BlkList));
+		Ext2BlksFree(drive, old.b, old.n);
+		Free(old.b);
+	}
+	MemSet(inode->i_block, 0, sizeof(U32) * EXT2_N_BLOCKS);
+	if (n)
+	{
+		blks = MAlloc((n + meta) * sizeof(I64));
+		goal = info->sb.s_first_data_block + (ino - 1) / info->sb.s_inodes_per_group * info->sb.s_blocks_per_group;
+		if ((cnt = Ext2BlksAlloc(drive, goal, n + meta, blks)) != n + meta)
+		{//Free counts didn't match the bitmaps.
+			Ext2BlksFree(drive, blks, cnt);
+			Free(blks);
+			if (_old)
+			{//Old blocks not freed: still the file's on disk.
+				Free(_old->b);
+				MemSet(_old, 0, sizeof(CExt2BlkList));
+			}
+			PrintErr("Disk Full\n");
+			inode->i_size = 0;
+			inode->i_size_high = 0;
+			inode->i_blocks = 0;
+			return FALSE;
+		}
+//Data: blks[0..n-1], indirect blocks: blks[n..].
+		full = size / info->blk_size;
+		i = 0;
+		while (i < full)
+		{
+			run = 1;
+			while (i + run < full && blks[i + run] == blks[i] + run)
+				run++;
+			Ext2BlkWrite(drive, buf + i * info->blk_size, blks[i], run);
+			i += run;
+		}
+		if (full < n)
+		{//Last partial block, padded with zeros.
+			tmp = CAlloc(info->blk_size);
+			MemCopy(tmp, buf + full * info->blk_size, size - full * info->blk_size);
+			Ext2BlkWrite(drive, tmp, blks[full], 1);
+			Free(tmp);
+		}
+		for (i = 0; i < n && i < EXT2_NDIR_BLOCKS; i++)
+			inode->i_block[i] = blks[i];
+		data = blks + EXT2_NDIR_BLOCKS;
+		rem = n - EXT2_NDIR_BLOCKS;
+		if (rem > 0)
+		{
+			cnt = MinI64(rem, per);
+			inode->i_block[EXT2_IND_BLOCK] = Ext2IndBuild(drive, 0, data, cnt, blks + n, &mi);
+			data += cnt;
+			rem -= cnt;
+		}
+		if (rem > 0)
+		{
+			cnt = MinI64(rem, per * per);
+			inode->i_block[EXT2_DIND_BLOCK] = Ext2IndBuild(drive, 1, data, cnt, blks + n, &mi);
+			data += cnt;
+			rem -= cnt;
+		}
+		if (rem > 0)
+			inode->i_block[EXT2_TIND_BLOCK] = Ext2IndBuild(drive, 2, data, rem, blks + n, &mi);
+		Free(blks);
+	}
+	inode->i_size = size & 0xFFFFFFFF;
+	if (inode->i_mode & EXT2_S_IFMT == EXT2_S_IFREG)
+		inode->i_size_high = size >> 32;
+	inode->i_blocks = (n + meta) * info->sects_per_blk;
+	if (inode->i_file_acl)
+		inode->i_blocks += info->sects_per_blk;
+
+	return TRUE;
+}
+
+U0 Ext2XattrRelease(CDrive *drive, I64 blk)
+{//Drop one reference to an extended attribute block, freeing it at zero.
+	CExt2Info	*info = Ext2Info(drive);
+	U32			*buf = MAlloc(info->blk_size);
+	I64			 b[1];
+
+	if (Ext2BlkRead(drive, buf, blk, 1) && buf[0] == EXT2_XATTR_MAGIC)
+	{
+		if (buf[1] > 1)
+		{
+			buf[1]--;
+			Ext2BlkWrite(drive, buf, blk, 1);
+		}
+		else
+		{
+			b[0] = blk;
+			Ext2BlksFree(drive, b, 1);
+		}
+	}
+	Free(buf);
+}
+
+U0 Ext2InodeRelease(CDrive *drive, I64 ino, CExt2Inode *inode)
+{//Free an inode that has no links left, with all its blocks.
+	CExt2BlkList	l;
+	Bool			is_dir = inode->i_mode & EXT2_S_IFMT == EXT2_S_IFDIR;
+
+	MemSet(&l, 0, sizeof(CExt2BlkList));
+	Ext2InodeBlksCollect(drive, inode, &l);
+	Ext2BlksFree(drive, l.b, l.n);
+	Free(l.b);
+	if (inode->i_file_acl)
+		Ext2XattrRelease(drive, inode->i_file_acl);
+	inode->i_links_count	= 0;
+	inode->i_dtime			= Ext2Now;
+	inode->i_size			= 0;
+	inode->i_size_high		= 0;
+	inode->i_blocks			= 0;
+	inode->i_file_acl		= 0;
+	MemSet(inode->i_block, 0, sizeof(U32) * EXT2_N_BLOCKS);
+	Ext2InodeFree(drive, ino, is_dir);
+	Ext2InodeWrite(drive, ino, inode);
+}
+
+U0 Ext2DirRecFill(CDrive *drive, CExt2DirEntry *de, U8 *name, I64 len, I64 ino, I64 ftype)
+{//Set a record's inode, name and type. rec_len is left alone.
+	de->inode		= ino;
+	de->name_len	= len;
+	if (Ext2Info(drive)->filetype)
+		de->file_type = ftype;
+	else
+		de->file_type = 0; //High byte of the 16-bit name_len.
+	MemCopy(de(U8 *) + sizeof(CExt2DirEntry), name, len);
+}
+
+U0 Ext2DirTouch(CDrive *drive, I64 dir_ino, CExt2Inode *dinode)
+{//After changing a directory's records: drop the hash index flag, set times, write the inode.
+	dinode->i_flags &= ~EXT2_INDEX_FL;
+	dinode->i_mtime = Ext2Now;
+	dinode->i_ctime = dinode->i_mtime;
+	Ext2InodeWrite(drive, dir_ino, dinode);
+}
+
+Bool Ext2DirAdd(CDrive *drive, I64 dir_ino, U8 *name, I64 ino, I64 ftype)
+{//Add a record name -> ino to directory dir_ino. FALSE if the disk is full.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2Inode		 dinode;
+	CExt2DirEntry	*de, *de2;
+	CExt2Map		 map;
+	I64				 len = StrLen(name), need, used = 0, pos = 0, dir_size, blk, pblk, found = -1;
+	U8				*dir, *dir2;
+	Bool			 res = FALSE;
+	CExt2BlkList	 old;
+
+	MemSet(&old, 0, sizeof(CExt2BlkList));
+	need = (8 + len + 3) & ~3;
+	if (!Ext2InodeRead(drive, dir_ino, &dinode) || dinode.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR ||
+			!(dir = Ext2InodeDataRead(drive, &dinode, &dir_size)))
+		return FALSE;
+	while (pos + 8 <= dir_size)
+	{
+		de = dir + pos;
+		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
+		{
+			Free(dir);
+			throw('Ext2');
+		}
+		if (de->inode)
+			used = (8 + Ext2DirNameLen(drive, de) + 3) & ~3;
+		else
+			used = 0;
+		if (de->rec_len - used >= need)
+		{
+			found = pos;
+			break;
+		}
+		pos += de->rec_len;
+	}
+	if (found >= 0)
+	{//Use the free space at the end of a record. Records never cross a block.
+		de = dir + found;
+		if (used)
+		{
+			de2 = dir + found + used;
+			de2->rec_len = de->rec_len - used;
+			de->rec_len = used;
+			de = de2;
+		}
+		Ext2DirRecFill(drive, de, name, len, ino, ftype);
+		blk = found / info->blk_size;
+		Ext2MapInit(&map);
+		pblk = Ext2BlkMap(drive, &dinode, blk, &map);
+		Ext2MapFree(&map);
+		if (!pblk)
+		{
+			Free(dir);
+			throw('Ext2');
+		}
+		Ext2BlkWrite(drive, dir + blk * info->blk_size, pblk, 1);
+		res = TRUE;
+	}
+	else
+	{//Grow the directory by one block holding just this record.
+		dir2 = CAlloc(dir_size + info->blk_size);
+		MemCopy(dir2, dir, dir_size);
+		de = dir2 + dir_size;
+		de->rec_len = info->blk_size;
+		Ext2DirRecFill(drive, de, name, len, ino, ftype);
+		res = Ext2InodeDataWrite(drive, dir_ino, &dinode, dir2, dir_size + info->blk_size, &old);
+		Free(dir2);
+	}
+	Free(dir);
+	if (res)
+		Ext2DirTouch(drive, dir_ino, &dinode);
+	Ext2BlksFree(drive, old.b, old.n); //Old directory blocks, now that the inode points elsewhere.
+	Free(old.b);
+
+	return res;
+}
+
+I64 Ext2DirRemove(CDrive *drive, I64 dir_ino, U8 *name)
+{//Remove name's record from directory dir_ino. Returns its inode number, 0 if not found.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2Inode		 dinode;
+	CExt2DirEntry	*de, *prev_de;
+	CExt2Map		 map;
+	I64				 len = StrLen(name), pos = 0, prev = -1, dir_size, blk, pblk, res = 0;
+	U8				*dir;
+
+	if (!Ext2InodeRead(drive, dir_ino, &dinode) || dinode.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR ||
+			!(dir = Ext2InodeDataRead(drive, &dinode, &dir_size)))
+		return 0;
+	while (pos + 8 <= dir_size)
+	{
+		if (!(pos % info->blk_size))
+			prev = -1;
+		de = dir + pos;
+		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
+			break;
+		if (de->inode && Ext2DirNameLen(drive, de) == len && !MemCompare(de(U8 *) + sizeof(CExt2DirEntry), name, len))
+		{
+			res = de->inode;
+			if (prev >= 0)
+			{//Merge into the previous record.
+				prev_de = dir + prev;
+				prev_de->rec_len += de->rec_len;
+			}
+			else //First record of a block: mark unused.
+				de->inode = 0;
+			blk = pos / info->blk_size;
+			Ext2MapInit(&map);
+			pblk = Ext2BlkMap(drive, &dinode, blk, &map);
+			Ext2MapFree(&map);
+			if (pblk)
+				Ext2BlkWrite(drive, dir + blk * info->blk_size, pblk, 1);
+			break;
+		}
+		prev = pos;
+		pos += de->rec_len;
+	}
+	Free(dir);
+	if (res)
+		Ext2DirTouch(drive, dir_ino, &dinode);
+
+	return res;
+}
+
+Bool Ext2DirIsEmpty(CDrive *drive, I64 ino)
+{//TRUE if directory ino holds only "." and "..".
+	U8		*dir, name[CDIR_FILENAME_LEN];
+	I64		 dir_size, pos = 0, e_ino, ftype;
+	Bool	 res = TRUE;
+
+	if (!(dir = Ext2DirRead(drive, ino, &dir_size)))
+		return FALSE;
+	while (Ext2DirEntryNext(drive, dir, dir_size, &pos, &e_ino, name, &ftype))
+		if (StrCompare(name, ".") && StrCompare(name, ".."))
+		{//Includes names too long for ZealOS ("").
+			res = FALSE;
+			break;
+		}
+	Free(dir);
+
+	return res;
+}
+
+Bool Ext2Writable(CDrive *drive)
+{
+	if (drive->fs_type != FSt_EXT2)
+		PrintErr("Not ext2 Drive\n");
+	else if (Ext2Info(drive)->read_only)
+		PrintErr("File System Not Writable (ext2 features or journal)\n");
+	else
+		return TRUE;
+	return FALSE;
+}
+
+//The Ext2...Ino functions work on a directory inode number. The caller holds the drive lock and
+//calls $LK,"Ext2MetaFlush",A="MN:Ext2MetaFlush"$() afterwards.
+
+I64 Ext2FileWriteIno(CDrive *drive, I64 dir_ino, U8 *name, U8 *buf, I64 size, CDate cdt, I64 attr)
+{//Write a whole file. Returns its inode number, 0 on failure.
+	CExt2Info		*info = Ext2Info(drive);
+	CDirEntry		 de;
+	CExt2Inode		 inode;
+	CExt2BlkList	 old;
+	I64				 ino;
+	Bool			 is_new = FALSE;
+
+	if (!dir_ino)
+		return 0;
+	if (Ext2FileFind(drive, dir_ino, name, &de))
+	{
+		if (de.attr & RS_ATTR_DIR)
+		{
+			PrintErr("Is a directory: \"%s\".\n", name);
+			return 0;
+		}
+		ino = de.clus;
+		Ext2InodeRead(drive, ino, &inode);
+	}
+	else
+	{
+		if (Ext2NameFind(drive, dir_ino, name, StrLen(name)))
+		{
+			PrintErr("Name used by something that is not a file: \"%s\".\n", name);
+			return 0;
+		}
+		if (!(ino = Ext2InodeAlloc(drive, (dir_ino - 1) / info->sb.s_inodes_per_group, FALSE)))
+		{
+			PrintErr("Disk Full (no free inodes)\n");
+			return 0;
+		}
+		is_new = TRUE;
+		MemSet(&inode, 0, sizeof(CExt2Inode));
+		inode.i_mode		= EXT2_MODE_FILE;
+		inode.i_links_count	= 1;
+	}
+	if (attr & RS_ATTR_READ_ONLY)
+		inode.i_mode &= ~EXT2_MODE_WRITE;
+	if (!Ext2InodeDataWrite(drive, ino, &inode, buf, size, &old))
+	{
+		if (is_new)
+			Ext2InodeFree(drive, ino, FALSE);
+		return 0;
+	}
+	inode.i_mtime = Ext2CDate2Unix(cdt);
+	inode.i_ctime = Ext2Now;
+	inode.i_atime = inode.i_ctime;
+	Ext2InodeWrite(drive, ino, &inode, is_new);
+	Ext2BlksFree(drive, old.b, old.n); //Old data, now that the inode points to the new blocks.
+	Free(old.b);
+	if (is_new && !Ext2DirAdd(drive, dir_ino, name, ino, EXT2_FT_REG_FILE))
+	{
+		Ext2InodeRelease(drive, ino, &inode);
+		return 0;
+	}
+	return ino;
+}
+
+I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
+{//Make a directory. Returns its inode number, 0 on failure.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2Inode		 inode, parent;
+	CExt2DirEntry	*d;
+	I64				 ino;
+	U8				*buf;
+	Bool			 ok;
+
+	if (!dir_ino)
+		return 0;
+	if (Ext2NameFind(drive, dir_ino, name, StrLen(name)))
+	{
+		PrintErr("File exists: \"%s\".\n", name);
+		return 0;
+	}
+	if (!Ext2InodeRead(drive, dir_ino, &parent) || parent.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR)
+		return 0;
+	if (!(ino = Ext2InodeAlloc(drive, (dir_ino - 1) / info->sb.s_inodes_per_group, TRUE)))
+	{
+		PrintErr("Disk Full (no free inodes)\n");
+		return 0;
+	}
+	MemSet(&inode, 0, sizeof(CExt2Inode));
+	inode.i_mode		= EXT2_MODE_DIR;
+	inode.i_links_count	= 2;
+	inode.i_mtime		= Ext2Now;
+	inode.i_ctime		= inode.i_mtime;
+	inode.i_atime		= inode.i_mtime;
+	buf = CAlloc(info->blk_size);
+	d = buf;
+	d->rec_len = 12;
+	Ext2DirRecFill(drive, d, ".", 1, ino, EXT2_FT_DIR);
+	d = buf + 12;
+	d->rec_len = info->blk_size - 12;
+	Ext2DirRecFill(drive, d, "..", 2, dir_ino, EXT2_FT_DIR);
+	ok = Ext2InodeDataWrite(drive, ino, &inode, buf, info->blk_size);
+	Free(buf);
+	if (!ok)
+	{
+		Ext2InodeFree(drive, ino, TRUE);
+		return 0;
+	}
+	Ext2InodeWrite(drive, ino, &inode, TRUE);
+	if (!Ext2DirAdd(drive, dir_ino, name, ino, EXT2_FT_DIR))
+	{
+		Ext2InodeRelease(drive, ino, &inode);
+		return 0;
+	}
+	Ext2InodeRead(drive, dir_ino, &parent); //Ext2DirAdd changed it.
+	parent.i_links_count++; //The new ".." record.
+	Ext2InodeWrite(drive, dir_ino, &parent);
+
+	return ino;
+}
+
+I64 Ext2FilesDelIno(CDrive *drive, I64 dir_ino, U8 *files_find_mask, I64 fuf_flags, Bool del_dir, Bool print_message)
+{//Delete matching files (and empty directories if del_dir). Returns the number of files deleted.
+	U8			*dir, name[CDIR_FILENAME_LEN];
+	I64			 dir_size, pos = 0, ino, ftype, res = 0;
+	CDirEntry	*list = NULL, *tmpde, *next;
+	CExt2Inode	 inode, parent;
+
+	if (!dir_ino || !(dir = Ext2DirRead(drive, dir_ino, &dir_size)))
+		return 0;
+	while (Ext2DirEntryNext(drive, dir, dir_size, &pos, &ino, name, &ftype))
+		if (*name && StrCompare(name, ".") && StrCompare(name, "..") &&
+				FilesFindMatch(name, files_find_mask, fuf_flags))
+		{
+			tmpde = MAlloc(sizeof(CDirEntry));
+			if (Ext2CDirFill(drive, tmpde, ino, name) && (del_dir || !(tmpde->attr & RS_ATTR_DIR)))
+			{
+				tmpde->next = list;
+				list = tmpde;
+			}
+			else
+				Free(tmpde);
+		}
+	Free(dir);
+	while (list)
+	{
+		next = list->next;
+		ino = list->clus;
+		if (list->attr & RS_ATTR_DIR && !Ext2DirIsEmpty(drive, ino))
+			PrintErr("Directory not empty: \"%s\".\n", list->name);
+		else if (Ext2DirRemove(drive, dir_ino, list->name) == ino)
+		{
+			if (print_message)
+				"Del %s\n", list->name;
+			Ext2InodeRead(drive, ino, &inode);
+			if (list->attr & RS_ATTR_DIR)
+			{
+				Ext2InodeRelease(drive, ino, &inode);
+				Ext2InodeRead(drive, dir_ino, &parent);
+				if (parent.i_links_count > 1)
+					parent.i_links_count--; //Its ".." is gone.
+				Ext2InodeWrite(drive, dir_ino, &parent);
+			}
+			else
+			{
+				res++;
+				if (inode.i_links_count > 1)
+				{//Hard link: other names remain.
+					inode.i_links_count--;
+					inode.i_ctime = Ext2Now;
+					Ext2InodeWrite(drive, ino, &inode);
+				}
+				else
+					Ext2InodeRelease(drive, ino, &inode);
+			}
+		}
+		Free(list);
+		list = next;
+	}
+	return res;
+}
+
+I64 Ext2FileWrite(CDrive *drive, U8 *cur_dir, U8 *name, U8 *buf, I64 size, CDate cdt, I64 attr)
+{//Write a whole file. Returns its inode number, 0 on failure.
+	I64		res = 0;
+	Bool	unlock, unlock_break;
+
+	if (size < 0)
+		size = 0;
+	if (!Ext2Writable(drive))
+		return 0;
+	if (!FileNameCheck(name))
+	{
+		PrintErr("Invalid FileName: \"%s\".\n", name);
+		return 0;
+	}
+	try
+	{
+		unlock_break = BreakLock;
+		unlock = DriveLock(drive);
+		res = Ext2FileWriteIno(drive, Name2DirClus(drive, cur_dir), name, buf, size, cdt, attr);
+		Ext2MetaFlush(drive);
+		if (unlock)
+			DriveUnlock(drive);
+		if (unlock_break)
+			BreakUnlock;
+	}
+	catch
+	{
+		Ext2OpAbort(drive);
+		if (unlock)
+			DriveUnlock(drive);
+		if (unlock_break)
+			BreakUnlock;
+	}
+	return res;
+}
+
+Bool Ext2MkDir(CDrive *drive, U8 *cur_dir, U8 *name, I64 entry_count)
+{//entry_count is ignored: directories grow one block at a time.
+	Bool res = FALSE, unlock, unlock_break;
+
+	entry_count = 0;
+	if (!Ext2Writable(drive))
+		return FALSE;
+	try
+	{
+		unlock_break = BreakLock;
+		unlock = DriveLock(drive);
+		res = ToBool(Ext2MkDirIno(drive, Name2DirClus(drive, cur_dir), name));
+		Ext2MetaFlush(drive);
+		if (unlock)
+			DriveUnlock(drive);
+		if (unlock_break)
+			BreakUnlock;
+	}
+	catch
+	{
+		Ext2OpAbort(drive);
+		if (unlock)
+			DriveUnlock(drive);
+		if (unlock_break)
+			BreakUnlock;
+	}
+	return res;
+}
+
+I64 Ext2FilesDel(CDrive *drive, U8 *cur_dir, U8 *files_find_mask, I64 fuf_flags, Bool del_dir, Bool print_message)
+{
+	I64		res = 0;
+	Bool	unlock, unlock_break;
+
+	if (!Ext2Writable(drive))
+		return 0;
+	try
+	{
+		unlock_break = BreakLock;
+		unlock = DriveLock(drive);
+		res = Ext2FilesDelIno(drive, Name2DirClus(drive, cur_dir), files_find_mask, fuf_flags, del_dir, print_message);
+		Ext2MetaFlush(drive);
+		if (unlock)
+			DriveUnlock(drive);
+		if (unlock_break)
+			BreakUnlock;
+	}
+	catch
+	{
+		Ext2OpAbort(drive);
+		if (unlock)
+			DriveUnlock(drive);
+		if (unlock_break)
+			BreakUnlock;
+	}
+	return res;
+}
+
+Bool Ext2DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_chain)
+{//Only updates an existing entry's time and read-only attribute (see $LK,"Touch",A="MN:Touch"$).
+//Files are created with $LK,"Ext2FileWrite",A="MN:Ext2FileWrite"$().
+	CDirEntry	de;
+	CExt2Inode	inode;
+	Bool		res = FALSE, unlock;
+
+	free_old_chain = FALSE;
+	if (!Ext2Writable(drive))
+		return FALSE;
+	try
+	{
+		unlock = DriveLock(drive);
+		if (Ext2FileFind(drive, Name2DirClus(drive, cur_dir), tmpde->name, &de) && Ext2InodeRead(drive, de.clus, &inode))
+		{
+			inode.i_mtime = Ext2CDate2Unix(tmpde->datetime);
+			inode.i_ctime = Ext2Now;
+			if (tmpde->attr & RS_ATTR_READ_ONLY)
+				inode.i_mode &= ~EXT2_MODE_WRITE;
+			else if (!(inode.i_mode & EXT2_MODE_WRITE))
+				inode.i_mode |= 0x80; //Owner write.
+			res = Ext2InodeWrite(drive, de.clus, &inode);
+			Ext2MetaFlush(drive);
+		}
+		else
+			PrintErr("File not found: \"%s\".\n", tmpde->name);
+		if (unlock)
+			DriveUnlock(drive);
+	}
+	catch
+	{
+		Ext2OpAbort(drive);
+		if (unlock)
+			DriveUnlock(drive);
+	}
+
+	return res;
+}
+
+//------------------------------------------------------------------------------------------------
+//Format, check, free space.
+
+Bool Ext2GroupHasSuper(I64 g)
+{//sparse_super: superblock and descriptor backups only in groups 0, 1 and powers of 3, 5 and 7.
+	I64 p;
+
+	if (g <= 1)
+		return TRUE;
+	p = 3;
+	while (p < g)
+		p *= 3;
+	if (p == g)
+		return TRUE;
+	p = 5;
+	while (p < g)
+		p *= 5;
+	if (p == g)
+		return TRUE;
+	p = 7;
+	while (p < g)
+		p *= 7;
+	return p == g;
+}
+
+I64 Ext2GroupMeta(I64 g, I64 gdt_blks, I64 itb)
+{//Blocks at the start of group g used by superblock + descriptors (if any), 2 bitmaps, inode table.
+	I64 res = 2 + itb;
+
+	if (Ext2GroupHasSuper(g))
+		res += 1 + gdt_blks;
+	return res;
+}
+
+Bool Ext2Format(U8 drv_let, Bool quick=TRUE)
+{//Make an ext2 file system on a partition: revision 1, 256-byte inodes, 4K blocks (1K below 64 MB),
+//features filetype, sparse_super, large_file. Returns TRUE on success.
+	CDrive			*drive = Letter2Drive(drv_let);
+	CExt2SuperBlk	*sb = CAlloc(sizeof(CExt2SuperBlk));
+	CExt2GroupDesc	*gdt = NULL;
+	CExt2Inode		 inode;
+	CExt2DirEntry	*de;
+	I64				 bs, spb, blocks, first, bpg, groups, ipg, ipb, itb, gdt_blks, g, base, num, meta, i,
+					 now = Ext2Now, root_blk, lf_blk, lf_blks, free_blks = 0, free_inos = 0, used;
+	U8				*bmp = NULL, *buf = NULL;
+	Bool			 res = FALSE, unlock;
+
+	try
+	{
+		unlock = DriveLock(drive);
+		if (drive->size << BLK_SIZE_BITS >= 0x4000000)
+			bs = 4096;
+		else
+			bs = 1024;
+		spb		= bs >> BLK_SIZE_BITS;
+		blocks	= MinI64(drive->size / spb, 0xFFFFFFFF);
+		if (bs == 1024)
+			first = 1;
+		else
+			first = 0;
+		bpg = 8 * bs;
+		ipb = bs / 256;
+		for (i = 0; i < 2; i++)
+		{//Second pass after dropping a last group too small to be useful.
+			groups		= (blocks - first + bpg - 1) / bpg;
+			ipg			= (blocks * bs / 16384 + groups - 1) / groups;
+			ipg			= (ipg + MaxI64(8, ipb) - 1) & ~(MaxI64(8, ipb) - 1);
+			ipg			= MinI64(MaxI64(ipg, 16), bpg);
+			itb			= ipg / ipb;
+			gdt_blks	= (groups * sizeof(CExt2GroupDesc) + bs - 1) / bs;
+			base		= first + (groups - 1) * bpg;
+			if (blocks - base < Ext2GroupMeta(groups - 1, gdt_blks, itb) + 50)
+			{
+				if (groups == 1)
+				{
+					PrintErr("Partition too small for ext2\n");
+					throw('Ext2');
+				}
+				blocks = base;
+			}
+			else
+				break;
+		}
+		if (ipg * groups > 0xFFFFFFFF)
+			throw('Ext2');
+		DriveTypeSet(drv_let, FSt_EXT2);
+		Ext2Free(drive);
+		drive->fs_type = FSt_LINUX;
+		lf_blks = MinI64(16384 / bs, EXT2_NDIR_BLOCKS);
+
+		if (quick)
+		{//Zero what must start out zero: boot block, metadata and inode tables of every group.
+			BlkWriteZero(drive, drive->drv_offset, first * spb + 2);
+			for (g = 0; g < groups; g++)
+				BlkWriteZero(drive, drive->drv_offset + (first + g * bpg) * spb, Ext2GroupMeta(g, gdt_blks, itb) * spb);
+		}
+		else
+			BlkWriteZero(drive, drive->drv_offset, drive->size);
+
+		gdt = CAlloc(gdt_blks * bs);
+		bmp = MAlloc(bs);
+		for (g = 0; g < groups; g++)
+		{
+			base	= first + g * bpg;
+			num		= MinI64(bpg, blocks - base);
+			meta	= Ext2GroupMeta(g, gdt_blks, itb);
+			gdt[g].bg_block_bitmap	= base + meta - itb - 2;
+			gdt[g].bg_inode_bitmap	= base + meta - itb - 1;
+			gdt[g].bg_inode_table	= base + meta - itb;
+//Block bitmap: metadata used, bits past the end of the file system set.
+			used = meta;
+			if (!g)
+			{
+				root_blk	= base + meta;
+				lf_blk		= root_blk + 1;
+				used		+= 1 + lf_blks;
+			}
+			MemSet(bmp, 0, bs);
+			for (i = 0; i < used; i++)
+				Bts(bmp, i);
+			for (i = num; i < bpg; i++)
+				Bts(bmp, i);
+			gdt[g].bg_free_blocks_count = num - used;
+			free_blks += num - used;
+			BlkWrite(drive, bmp, drive->drv_offset + gdt[g].bg_block_bitmap * spb, spb);
+//Inode bitmap: reserved inodes 1-11 in group 0, padding past inodes_per_group set.
+			MemSet(bmp, 0, bs);
+			used = 0;
+			if (!g)
+				used = EXT2_GOOD_OLD_FIRST_INO;
+			for (i = 0; i < used; i++)
+				Bts(bmp, i);
+			for (i = ipg; i < 8 * bs; i++)
+				Bts(bmp, i);
+			gdt[g].bg_free_inodes_count = ipg - used;
+			free_inos += ipg - used;
+			if (!g)
+				gdt[g].bg_used_dirs_count = 2;
+			BlkWrite(drive, bmp, drive->drv_offset + gdt[g].bg_inode_bitmap * spb, spb);
+		}
+
+		sb->s_inodes_count			= ipg * groups;
+		sb->s_blocks_count			= blocks;
+		sb->s_r_blocks_count		= blocks / 20;
+		sb->s_free_blocks_count		= free_blks;
+		sb->s_free_inodes_count		= free_inos;
+		sb->s_first_data_block		= first;
+		if (bs == 4096)
+			sb->s_log_block_size	= 2;
+		else
+			sb->s_log_block_size	= 0;
+		sb->s_log_frag_size			= sb->s_log_block_size;
+		sb->s_blocks_per_group		= bpg;
+		sb->s_frags_per_group		= bpg;
+		sb->s_inodes_per_group		= ipg;
+		sb->s_wtime					= now;
+		sb->s_max_mnt_count			= -1;
+		sb->s_magic					= EXT2_SUPER_MAGIC;
+		sb->s_state					= EXT2_VALID_FS;
+		sb->s_errors				= 1; //Continue
+		sb->s_lastcheck				= now;
+		sb->s_rev_level				= 1;
+		sb->s_first_ino				= EXT2_GOOD_OLD_FIRST_INO;
+		sb->s_inode_size			= 256;
+		sb->s_feature_incompat		= EXT2_FEATURE_INCOMPAT_FILETYPE;
+		sb->s_feature_ro_compat		= EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
+		for (i = 0; i < 4; i++)
+			sb->s_uuid[i << 2](U32) = RandU32;
+		sb->s_uuid[6] = sb->s_uuid[6] & 0x0F | 0x40; //Random UUID (version 4)
+		sb->s_uuid[8] = sb->s_uuid[8] & 0x3F | 0x80;
+		StrCopy(sb->s_volume_name, "ZealOS");
+		for (g = 0; g < groups; g++)
+			if (Ext2GroupHasSuper(g))
+			{
+				base = first + g * bpg;
+				sb->s_block_group_nr = g;
+				if (!g)
+					BlkWrite(drive, sb, drive->drv_offset + 2, 2);
+				else
+					BlkWrite(drive, sb, drive->drv_offset + base * spb, 2);
+				BlkWrite(drive, gdt, drive->drv_offset + (base + 1) * spb, gdt_blks * spb);
+			}
+
+//Root and lost+found, written through the driver.
+		if (!Ext2Init(drive))
+			throw('Ext2');
+		buf = CAlloc(bs);
+		de = buf;
+		de->rec_len = 12;
+		Ext2DirRecFill(drive, de, ".", 1, EXT2_ROOT_INO, EXT2_FT_DIR);
+		de = buf + 12;
+		de->rec_len = 12;
+		Ext2DirRecFill(drive, de, "..", 2, EXT2_ROOT_INO, EXT2_FT_DIR);
+		de = buf + 24;
+		de->rec_len = bs - 24;
+		Ext2DirRecFill(drive, de, "lost+found", 10, EXT2_GOOD_OLD_FIRST_INO, EXT2_FT_DIR);
+		Ext2BlkWrite(drive, buf, root_blk, 1);
+		MemSet(&inode, 0, sizeof(CExt2Inode));
+		inode.i_mode		= EXT2_MODE_DIR;
+		inode.i_links_count	= 3;
+		inode.i_size		= bs;
+		inode.i_blocks		= spb;
+		inode.i_atime		= now;
+		inode.i_ctime		= now;
+		inode.i_mtime		= now;
+		inode.i_block[0]	= root_blk;
+		Ext2InodeWrite(drive, EXT2_ROOT_INO, &inode, TRUE);
+
+		MemSet(buf, 0, bs);
+		de = buf;
+		de->rec_len = 12;
+		Ext2DirRecFill(drive, de, ".", 1, EXT2_GOOD_OLD_FIRST_INO, EXT2_FT_DIR);
+		de = buf + 12;
+		de->rec_len = bs - 12;
+		Ext2DirRecFill(drive, de, "..", 2, EXT2_ROOT_INO, EXT2_FT_DIR);
+		Ext2BlkWrite(drive, buf, lf_blk, 1);
+		MemSet(buf, 0, bs);
+		de = buf;
+		de->rec_len = bs; //Empty record filling the block.
+		for (i = 1; i < lf_blks; i++)
+		{
+			Ext2BlkWrite(drive, buf, lf_blk + i, 1);
+			inode.i_block[i] = lf_blk + i;
+		}
+		inode.i_mode		= 0x41C0; //Directory rwx------
+		inode.i_links_count	= 2;
+		inode.i_size		= lf_blks * bs;
+		inode.i_blocks		= lf_blks * spb;
+		inode.i_block[0]	= lf_blk;
+		Ext2InodeWrite(drive, EXT2_GOOD_OLD_FIRST_INO, &inode, TRUE);
+		Ext2MetaFlush(drive);
+		res = TRUE;
+		if (unlock)
+			DriveUnlock(drive);
+	}
+	catch
+	{
+		if (unlock)
+			DriveUnlock(drive);
+	}
+	Free(buf);
+	Free(bmp);
+	Free(gdt);
+	Free(sb);
+
+	return res;
+}
+
+I64 Ext2UnusedDriveSpace(U8 drv_let=0)
+{//Free bytes, from the superblock count.
+	CDrive		*drive = Letter2Drive(drv_let);
+	CExt2Info	*info;
+
+	if (drive->fs_type != FSt_EXT2)
+		return 0;
+	info = Ext2Info(drive);
+	return info->sb.s_free_blocks_count * info->blk_size;
+}
+
+U8 *Ext2BlkBmpRead(U8 drv_let, I64 *_blks)
+{//Block bitmap of the whole volume in one MAlloc()ed buffer, for $LK,"DriveView",A="MN:DriveView"$(). Bit 0 is block
+//s_first_data_block, a set bit is a used block. *_blks gets the number of blocks. NULL if not ext2.
+	CDrive		*drive = Letter2Drive(drv_let);
+	CExt2Info	*info;
+	I64			 g, bytes;
+	U8			*res;
+	Bool		 unlock;
+
+	*_blks = 0;
+	if (drive->fs_type != FSt_EXT2)
+	{
+		PrintErr("Not ext2 Drive\n");
+		return NULL;
+	}
+	info = Ext2Info(drive);
+	bytes = info->sb.s_blocks_per_group >> 3;
+	res = MAlloc(info->groups * bytes);
+	try
+	{
+		unlock = DriveLock(drive);
+		for (g = 0; g < info->groups; g++)
+			MemCopy(res + g * bytes, Ext2BmpGet(drive, info->gdt[g].bg_block_bitmap), bytes);
+		*_blks = info->sb.s_blocks_count - info->sb.s_first_data_block;
+		if (unlock)
+			DriveUnlock(drive);
+	}
+	catch
+	{
+		Free(res);
+		if (unlock)
+			DriveUnlock(drive);
+	}
+	return res;
+}
+
+I64 Ext2CheckDisk(U8 drv_let, Bool fix=FALSE)
+{//Compare bitmaps with the free counts in the group descriptors and superblock, and check that
+//each group's bitmaps and inode table are marked used. fix corrects the counts.
+//Returns the number of problems. Linux e2fsck does a full check.
+	CDrive			*drive = Letter2Drive(drv_let);
+	CExt2Info		*info;
+	CExt2SuperBlk	*sb;
+	I64				 g, i, base, num, fb, fi, tot_b = 0, tot_i = 0, errs = 0, b;
+	U8				*bmp;
+	Bool			 unlock;
+
+	if (drive->fs_type != FSt_EXT2)
+	{
+		PrintErr("Not ext2 Drive\n");
+		return 0;
+	}
+	info = Ext2Info(drive);
+	sb = &info->sb;
+	try
+	{
+		unlock = DriveLock(drive);
+		for (g = 0; g < info->groups; g++)
+		{
+			base	= sb->s_first_data_block + g * sb->s_blocks_per_group;
+			num		= MinI64(sb->s_blocks_per_group, sb->s_blocks_count - base);
+			bmp		= Ext2BmpGet(drive, info->gdt[g].bg_block_bitmap);
+			fb = 0;
+			for (i = 0; i < num; i++)
+				if (!Bt(bmp, i))
+					fb++;
+			for (i = -2; i < info->sb.s_inodes_per_group * info->inode_size / info->blk_size; i++)
+			{//Block bitmap, inode bitmap (i = -2, -1), then inode table blocks.
+				if (i == -2)
+					b = info->gdt[g].bg_block_bitmap;
+				else if (i == -1)
+					b = info->gdt[g].bg_inode_bitmap;
+				else
+					b = info->gdt[g].bg_inode_table + i;
+				if (!(base <= b < base + num) || !Bt(bmp, b - base))
+				{
+					"Group %d: metadata block %d not marked used\n", g, b;
+					errs++;
+				}
+			}
+			if (fb != info->gdt[g].bg_free_blocks_count)
+			{
+				"Group %d: %d free blocks, descriptor says %d\n", g, fb, info->gdt[g].bg_free_blocks_count;
+				errs++;
+				if (fix)
+					info->gdt[g].bg_free_blocks_count = fb;
+			}
+			bmp = Ext2BmpGet(drive, info->gdt[g].bg_inode_bitmap);
+			fi = 0;
+			for (i = 0; i < sb->s_inodes_per_group; i++)
+				if (!Bt(bmp, i))
+					fi++;
+			if (fi != info->gdt[g].bg_free_inodes_count)
+			{
+				"Group %d: %d free inodes, descriptor says %d\n", g, fi, info->gdt[g].bg_free_inodes_count;
+				errs++;
+				if (fix)
+					info->gdt[g].bg_free_inodes_count = fi;
+			}
+			tot_b += fb;
+			tot_i += fi;
+		}
+		if (tot_b != sb->s_free_blocks_count)
+		{
+			"Superblock: %d free blocks, bitmaps say %d\n", sb->s_free_blocks_count, tot_b;
+			errs++;
+			if (fix)
+				sb->s_free_blocks_count = tot_b;
+		}
+		if (tot_i != sb->s_free_inodes_count)
+		{
+			"Superblock: %d free inodes, bitmaps say %d\n", sb->s_free_inodes_count, tot_i;
+			errs++;
+			if (fix)
+				sb->s_free_inodes_count = tot_i;
+		}
+		if (fix && errs && !info->read_only)
+			Ext2MetaFlush(drive);
+		if (unlock)
+			DriveUnlock(drive);
+	}
+	catch
+		if (unlock)
+			DriveUnlock(drive);
+
+	return errs;
+}

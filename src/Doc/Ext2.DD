@@ -1,0 +1,55 @@
+$WW,1$$FG,5$$TX+CX,"Ext2 File System"$$FG$
+
+ZealOS can read, write, format and boot from $FG,2$ext2$FG$ partitions, so files can be shared with Linux without $FG,2$FAT32$FG$'s limits. The driver is $LK,"::/Kernel/BlkDev/FileSysExt2.ZC"$.
+
+$LK,"Mount",A="MN:Mount"$() finds ext2 on MBR partitions of type $FG,2$0x83$FG$ (Linux). The usual commands work: $LK,"Dir",A="MN:Dir"$, $LK,"Cd",A="MN:Cd"$, $LK,"Copy",A="MN:Copy"$, $LK,"Del",A="MN:Del"$, $LK,"DirMake",A="MN:DirMake"$, $LK,"FileRead",A="MN:FileRead"$, $LK,"FileWrite",A="MN:FileWrite"$, $LK,"FOpen",A="MN:FOpen"$, $LK,"DiskCheck",A="MN:DiskCheck"$, $LK,"DriveView",A="MN:DriveView"$, $LK,"DriveUnused",A="MN:DriveUnused"$.
+
+$FG,5$Supported$FG$
+* Revision 0 and 1, block sizes 1K, 2K and 4K.
+
+* Features $FG,2$filetype$FG$, $FG,2$sparse_super$FG$ and $FG,2$large_file$FG$. Hash-indexed directories are read as plain ones, and lose the index when ZealOS changes them.
+
+* A volume with a journal ($FG,2$ext3$FG$), or with other features that allow it, is mounted read-only.
+
+* A volume with features that rule out reading it, like $FG,2$ext4$FG$ extents, or with a damaged superblock, is not mounted.  It shows as type $FG,2$LINUX$FG$.
+
+$FG,5$Limits$FG$
+* File names can have up to 37 characters, and only those $LK,"FileNameCheck",A="MN:FileNameCheck"$() allows.  Other names are not listed.  A directory that holds one can't be deleted.
+
+* Symbolic links and device files are not listed.
+
+* Owners and permissions are not used, except that a file nobody may write shows as read-only.  New files belong to $FG,2$root$FG$, with mode 644, and new directories with mode 755.
+
+* There is no contiguous attribute.  Names ending in $FG,2$.C$FG$ are ordinary files.
+
+* $LK,"FileWrite",A="MN:FileWrite"$() writes a whole file at a time.  $LK,"FOpen",A="MN:FOpen"$() keeps the whole file in memory until $LK,"FClose",A="MN:FClose"$(), so it needs as much memory as the file is big.
+
+* MBR partitions on $FG,2$SATA$FG$ drives only.  No $FG,2$GPT$FG$.
+
+$FG,5$Making an ext2 Partition$FG$
+$LK,"Format",A="MN:Format"$($FG,2$'D'$FG$,$FG,2$ TRUE$FG$,$FG,2$ FALSE$FG$,$FG,2$ FSt_EXT2$FG$) formats partition $FG,2$D$FG$ and sets its partition type.
+
+$BK,1$WARNING:$BK,0$	This erases the partition.
+
+Block size is 4K, or 1K on partitions smaller than 64 Meg.  Volumes made in Linux with $FG,2$mke2fs -t ext2$FG$ work, too.
+
+$FG,5$Booting from ext2$FG$
+The ZealOS boot loaders can't read ext2.  You need two partitions: a small $FG,2$FAT32$FG$ partition, which holds the $FG,2$Limine$FG$ boot loader and a copy of the kernel, and the ext2 partition, which holds everything else.  The OS installer does this when you choose ext2.  To do it by hand, boot the Limine install CD/DVD.  When the files have been copied to $FG,2$D$FG$ and $FG,2$C$FG$ is the $FG,2$FAT32$FG$ partition:
+
+$ID,2$1) $LK,"BootHDIns",A="MN:BootHDIns"$($FG,2$'D'$FG$) compiles the kernel.
+
+2) $FG,2$#include "::/Boot/Limine-BIOS-HDD.HH"$FG$ and $FG,2$#include "::/System/Boot/LimineMHDIns.ZC"$FG$ load the boot loader installer.  They are not loaded by default.
+
+3) $LK,"LimineExt2Ins",A="FF:::/System/Boot/LimineMHDIns.ZC,Bool LimineExt2Ins"$($FG,2$'C'$FG$,$FG,2$ 'D'$FG$) copies the kernel and the Limine files to $FG,2$C$FG$, and makes the disk bootable.
+$ID,-2$
+The kernel that boots is the copy on $FG,2$C$FG$.  Each time you recompile the kernel, $LK,"BootHDIns",A="MN:BootHDIns"$() updates that copy, if it is clear which one it is: the only partition on the same disk with the $FG,2$Limine$FG$ files and without a ZealOS system, when there is only one ext2 system on the disk.  Otherwise it tells you to do it: $LK,"Copy",A="MN:Copy"$($FG,2$"D:/Boot/Kernel.ZXE"$FG$,$FG,2$ "C:/Boot/Kernel.ZXE"$FG$).
+
+The installer's Upgrade option asks for the $FG,2$FAT32$FG$ partition, too, and updates the kernel and the $FG,2$Limine$FG$ files there.
+
+$FG,5$Safety$FG$
+ext2 has no journal.  While ZealOS writes, the volume is marked "not clean", and it is marked clean again at the end of each operation.  Both times, $LK,"BlkFlush",A="MN:BlkFlush"$() makes the disk empty its write cache, so that the marks and the other writes reach the disk in the right order.  If the power fails half way, or an error stops a write, the mark stays until $FG,2$e2fsck$FG$ is run in Linux.  ZealOS still mounts such a volume.  When a file is overwritten, the old blocks are freed only after the new data is written, if there is room for both.
+
+$LK,"DiskCheck",A="MN:DiskCheck"$() compares the free counts with the bitmaps, and can correct the counts.  It is not a replacement for $FG,2$e2fsck$FG$.
+
+$FG,5$Implementation$FG$
+$LK,"CDirEntry",A="MN:CDirEntry"$'s $FG,2$clus$FG$ is the inode number.  Block numbers in ext2 count from the start of the partition; the driver adds $LK,"CDrive",A="MN:CDrive"$'s $FG,2$drv_offset$FG$.  The superblock and the group descriptors are kept in memory in $LK,"CExt2Info",A="FF:::/Kernel/BlkDev/FileSysExt2.ZC,class CExt2Info"$, and written at the end of each operation by $LK,"Ext2MetaFlush",A="FF:::/Kernel/BlkDev/FileSysExt2.ZC,U0 Ext2MetaFlush"$().  Only the first copy of them is updated, like in Linux.

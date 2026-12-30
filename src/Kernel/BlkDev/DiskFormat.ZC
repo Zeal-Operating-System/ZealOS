@@ -37,6 +37,11 @@ Bool DriveTypeSet(U8 drv_let, I64 type=FSt_REDSEA)
 										mbr.p[i].type = MBR_PT_FAT32a;
 										break;
 
+									case FSt_EXT2: //Not made active: the boot partition keeps that.
+										mbr.p[i].type = MBR_PT_LINUX;
+										AHCIAtaBlksWrite(bd, &mbr, offset, 1);
+										return TRUE;
+
 									case FSt_ISO9660:
 										PrintErr("File System Not Writable\n");
 										throw('Drive');
@@ -72,7 +77,7 @@ U0 Format(I64 drv_let, Bool quick=TRUE, Bool confirm=TRUE, I64 type=FSt_FAT32)
 {//Format hard drive or RAM drive.
 //$BK,1$Warning:$BK,0$ Destroys all prev info.
 	//quick=FALSE means fill entire drive with zeros.
-	//Choose $LK,"FSt_FAT32",A="MN:FSt_FAT32"$ or $LK,"FSt_REDSEA",A="MN:FSt_REDSEA"$.
+	//Choose $LK,"FSt_FAT32",A="MN:FSt_FAT32"$, $LK,"FSt_REDSEA",A="MN:FSt_REDSEA"$ or $LK,"FSt_EXT2",A="MN:FSt_EXT2"$.
 	//You don't format a CD/DVD with this.
 	CDrive	*drive = Letter2Drive(drv_let);
 	Bool	 old_silent = IsSilent;
@@ -104,6 +109,19 @@ U0 Format(I64 drv_let, Bool quick=TRUE, Bool confirm=TRUE, I64 type=FSt_FAT32)
 			Silent(old_silent);
 			RedSeaFormat(drv_let, quick);
 			DiskCacheInvalidate(Letter2Drive(drv_let));
+			Drive(drv_let);
+			break;
+
+		case FSt_EXT2:
+			if (drive->bd->type != BDT_ATA)
+			{
+				PrintErr("ext2 needs a hard drive partition\n");
+				break;
+			}
+			Silent;
+			Drive(drv_let);
+			Silent(old_silent);
+			Ext2Format(drv_let, quick);
 			Drive(drv_let);
 			break;
 

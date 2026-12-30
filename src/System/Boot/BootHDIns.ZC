@@ -22,6 +22,51 @@ U0 MakeAll()
 		throw;
 }
 
+Bool BootFileFind(CDrive *drive, U8 *name)
+{
+	U8		*st = MStrPrint("%C:%s", Drive2Letter(drive), name);
+	Bool	 res = FileFind(st,, FUF_JUST_FILES);
+
+	Free(st);
+	return res;
+}
+
+U0 BootExt2KernelCopy(CDrive *sys_drive)
+{//No ZealOS boot record on ext2: Limine loads a copy of Kernel.ZXE from a FAT32 boot partition.
+//Update that copy if there is no doubt which one it is: the only partition of the same disk with
+//Limine's files and no system on it, and no other ext2 partition with a kernel on that disk.
+	CDrive	*drive, *boot_drive = NULL;
+	I64		 i, boots = 0, systems = 0;
+	U8		*src, *dst;
+	Bool	 res = FALSE;
+
+	for (i = 0, drive = blkdev.drvs; i < DRIVES_NUM; i++, drive++)
+		if (drive->drive_signature == DRIVE_SIGNATURE_VAL && drive->bd == sys_drive->bd)
+		{
+			if (drive->fs_type == FSt_EXT2)
+			{
+				if (BootFileFind(drive, BOOT_DIR_KERNEL_ZXE))
+					systems++;
+			}
+			else if (drive->fs_type == FSt_FAT32 && BootFileFind(drive, BOOT_DIR_KERNEL_ZXE) &&
+					BootFileFind(drive, "/Boot/ZealBooter.ELF") && !BootFileFind(drive, "/StartOS.ZC"))
+			{
+				boots++;
+				boot_drive = drive;
+			}
+		}
+	if (boots == 1 && systems == 1)
+	{
+		src = MStrPrint("%C:%s", Drive2Letter(sys_drive), BOOT_DIR_KERNEL_ZXE);
+		dst = MStrPrint("%C:%s", Drive2Letter(boot_drive), BOOT_DIR_KERNEL_ZXE);
+		res = Copy(src, dst);
+		Free(src);
+		Free(dst);
+	}
+	if (!res)
+		"Kernel.ZXE is on ext2: copy it to /Boot on the FAT32 boot partition. See ::/Doc/Ext2.DD.\n";
+}
+
 public U0 BootHDIns(U8 drv_let=0)
 {//$LK,"MakeAll",A="MN:MakeAll"$ and install new boot-loader.
 	CDrive		*drive;
@@ -45,6 +90,11 @@ public U0 BootHDIns(U8 drv_let=0)
 
 				if (!FileFind(BOOT_DIR_KERNEL_ZXE, &de, FUF_JUST_FILES))
 					"No Kernel.ZXE\n";
+				else if (drive->fs_type == FSt_EXT2)
+				{
+					Free(de.full_name);
+					BootExt2KernelCopy(drive);
+				}
 				else
 				{
 					Free(de.full_name);
